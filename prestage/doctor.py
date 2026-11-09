@@ -1,0 +1,131 @@
+"""启动自检。
+
+这台机器上跑的东西会读你的行为，所以它必须在启动前就证明自己没做错事。
+`doctor` 的每一条检查都对应设计文档里的一条安全承诺，而不是随便加的健康检查。
+"""
+
+from __future__ import annotations
+
+import os
+import platform
+from dataclasses import dataclass
+
+from . import netguard, win32api
+from .config import HARD_CAPS, Config
+from .crypto import make_vault, selftest
+from .errors import Win32Unavailable
+from .store import Store
+
+
+@dataclass
+class Check:
+    name: str
+    ok: bool
+    detail: str
+    critical: bool = False
+
+
+def run(cfg: Config, store: Store | None = None) -> list[Check]:
+    checks: list[Check] = []
+
+    checks.append(
+        Check(
+            "平台",
+            platform.system() == "Windows",
+            f"{platform.system()} {platform.release()}",
+            critical=True,
+        )
+    )
+
+    elevated = win32api.is_elevated()
+    checks.append(
+        Check(
+            "非管理员运行",
+            not elevated,
+            "当前是普通用户权限" if not elevated
+            else "以管理员身份运行——爆炸半径被放大了，不建议",
+        )
+    )
+
+    # 加密
+    try:
+        vault = make_vault(True)
+        ok = selftest(vault)
+        checks.append(Check("静态加密 (DPAPI)", ok, f"vault={vault.name} 自检{'通过' if ok else '失败'}",
+                            critical=True))
+    except Win32Unavailable as exc:
+        checks.append(Check("静态加密 (DPAPI)", False, str(exc), critical=True))
+
+    if store is not None:
+        checks.append(
+            Check(
+                "库内加密标记",
+                not store.is_insecure(),
+                "insecure=1（明文落盘！）" if store.is_insecure() else "insecure=0",
+                critical=True,
+            )
+        )
+        checks.append(
+            Check(
+                "窗口标题不落盘",
+                not cfg.store_title_hash,
+                "仅存哈希" if cfg.store_title_hash else "完全不存",
+            )
+        )
+        n = store.event_count()
+        checks.append(Check("事件存量", True, f"{n} 条"))
+
+    # TTL
+    checks.append(
+        Check(
+            "原始数据留存",
+            1 <= cfg.raw_ttl_days <= HARD_CAPS["raw_ttl_days"],
+            f"{cfg.raw_ttl_days} 天（上限 {HARD_CAPS['raw_ttl_days']}）",
+            critical=True,
+        )
+    )
+
+    # 出网
+    try:
+        netguard.install()
+        checks.append(Check("出网守卫", netguard.installed(), "socket 出网入口已拦截"))
+    except Exception as exc:  # pragma: no cover
+        checks.append(Check("出网守卫", False, f"安装失败：{exc}", critical=True))
+
+    # 数据目录
+    data_dir = str(cfg.data_dir)
+    local = os.environ.get("LOCALAPPDATA", "")
+    under_user = bool(local) and os.path.normcase(data_dir).startswith(
+        os.path.normcase(local)
+    )
+    checks.append(
+        Check(
+            "数据目录位置",
+            under_user,
+            data_dir if under_user else f"{data_dir}（不在当前用户 LOCALAPPDATA 下）",
+        )
+    )
+
+    checks.append(
+        Check(
+            "排除路径",
+            len(cfg.excludes()) >= 2,
+            f"{len(cfg.excludes())} 条前缀",
+        )
+    )
+
+    return checks
+
+
+def all_ok(checks: list[Check]) -> bool:
+    return all(c.ok for c in checks if c.critical)
+
+
+def format_checks(checks: list[Check]) -> str:
+    lines = ["─ 自检 ─────────────────────────────────────────────────"]
+    for c in checks:
+        mark = "✓" if c.ok else ("✗" if c.critical else "!")
+        flag = "" if c.ok else ("  ← 必须修" if c.critical else "  ← 建议修")
+        lines.append(f"  {mark} {c.name:<14} {c.detail}{flag}")
+    lines.append("────────────────────────────────────────────────────────")
+    return "\n".join(lines)

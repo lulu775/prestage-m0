@@ -1,0 +1,247 @@
+"""核心逻辑测试：配置硬上限、脱敏、切分、检索。
+
+这些测试不涉及"安全边界"，只保证逻辑正确。
+安全边界的测试在 test_security.py。
+"""
+
+from __future__ import annotations
+
+import os
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from prestage.config import Config, ConfigError
+from prestage.episode import build, segment
+from prestage.predict import predict, similarity
+from prestage.sanitize import (
+    display_label,
+    hash_text,
+    is_excluded,
+    normalize_path,
+    resource_key,
+    route_resource,
+)
+from prestage.store import RawEvent
+
+
+def _cfg(**kw) -> Config:
+    d = Path(tempfile.mkdtemp(prefix="prestage-test-"))
+    return Config(data_dir=d, **kw)
+
+
+class TestConfigCaps(unittest.TestCase):
+    def test_ttl_over_cap_rejected(self):
+        with self.assertRaises(ConfigError):
+            Config(data_dir=Path("x"), raw_ttl_days=31)
+
+    def test_ttl_zero_rejected(self):
+        with self.assertRaises(ConfigError):
+            Config(data_dir=Path("x"), raw_ttl_days=0)
+
+    def test_poll_too_fast_rejected(self):
+        # 比 4Hz 更快就不再是行为采样了
+        with self.assertRaises(ConfigError):
+            Config(data_dir=Path("x"), poll_interval_s=0.1)
+
+    def test_volume_cap_too_high_rejected(self):
+        with self.assertRaises(ConfigError):
+            Config(data_dir=Path("x"), max_events_per_day=50_000)
+
+    def test_defaults_are_safe(self):
+        cfg = _cfg()
+        self.assertTrue(cfg.encrypt)
+        self.assertFalse(cfg.store_title_hash)
+        self.assertLessEqual(cfg.raw_ttl_days, 7)
+
+    def test_data_dir_auto_excluded(self):
+        cfg = _cfg()
+        self.assertTrue(any(str(cfg.data_dir).lower() in e
+                            for e in cfg.excludes()))
+
+
+class TestSanitize(unittest.TestCase):
+    def test_normalize(self):
+        self.assertEqual(normalize_path("C:/a//b\\c"), "C:\\a\\b\\c")
+        self.assertEqual(normalize_path('  "C:\\a\\b"  '), "C:\\a\\b")
+
+    def test_excluded(self):
+        ex = (os.path.normcase("C:\\Temp"),)
+        self.assertTrue(is_excluded("C:\\Temp\\x.txt", ex))
+        self.assertTrue(is_excluded("c:\\temp\\x.txt", ex))
+        self.assertFalse(is_excluded("C:\\Temporary\\x.txt", ex))
+
+    def test_label_strips_directories(self):
+        label = display_label("C:\\Users\\bob\\秘密\\离婚协议_v3.docx")
+        self.assertNotIn("\\", label)
+        self.assertNotIn("Users", label)
+        self.assertIn("离婚协议", label)
+
+    def test_resource_key_url_strips_query(self):
+        k = resource_key("url", "https://ex.com/a/b?token=SECRET&x=1#frag")
+        self.assertNotIn("SECRET", k)
+        self.assertEqual(k, "ex.com/a/b")
+
+    def test_route(self):
+        self.assertEqual(route_resource("https://x.com")[0], "url")
+        self.assertEqual(route_resource("C:\\a\\b.py")[0], "file")
+        self.assertEqual(route_resource("C:\\Windows\\notepad.exe")[0], "app")
+        self.assertEqual(route_resource("C:\\Users\\bob\\proj")[0], "dir")
+
+    def test_hash_is_salted(self):
+        self.assertNotEqual(hash_text("a", b"1"), hash_text("a", b"2"))
+
+
+class TestSegmentation(unittest.TestCase):
+    def setUp(self):
+        self.cfg = _cfg(idle_gap_min=15)
+
+    def _ev(self, ts, kind, payload=None):
+        return RawEvent(ts, kind, payload or {})
+
+    def test_gap_splits(self):
+        base = 1_700_000_000_000
+        evs = [
+            self._ev(base, "unlock"),
+            self._ev(base + 60_000, "foreground", {"app": "C:\\a\\x.exe"}),
+            # 间隔 40 分钟，超过 15 分钟阈值
+            self._ev(base + 40 * 60_000, "foreground", {"app": "C:\\a\\y.exe"}),
+        ]
+        drafts = segment(evs, self.cfg)
+        self.assertEqual(len(drafts), 2)
+        self.assertEqual(drafts[1].trigger, "idle_gap")
+
+    def test_unlock_splits(self):
+        base = 1_700_000_000_000
+        evs = [
+            self._ev(base, "foreground", {"app": "C:\\a\\x.exe"}),
+            self._ev(base + 1_000, "unlock"),
+            self._ev(base + 2_000, "foreground", {"app": "C:\\a\\y.exe"}),
+        ]
+        drafts = segment(evs, self.cfg)
+        self.assertEqual(len(drafts), 2)
+        self.assertEqual(drafts[1].trigger, "unlock")
+
+    def test_lock_closes(self):
+        base = 1_700_000_000_000
+        evs = [
+            self._ev(base, "unlock"),
+            self._ev(base + 1_000, "lock"),
+            self._ev(base + 2_000, "foreground", {"app": "C:\\a\\y.exe"}),
+        ]
+        self.assertEqual(len(segment(evs, self.cfg)), 2)
+
+    def test_build_working_set(self):
+        base = 1_700_000_000_000
+        evs = [
+            self._ev(base, "unlock"),
+            self._ev(base + 5_000, "foreground", {"app": "C:\\a\\code.exe"}),
+            self._ev(base + 9_000, "file_open", {"name": "a.md"}),
+            self._ev(base + 12_000, "file_open", {"name": "a.md"}),  # 重复
+        ]
+        ids = {"app": 1, "file": 2}
+        eps, working = build(evs, self.cfg, lambda t, r: ids[t])
+        self.assertEqual(len(eps), 1)
+        self.assertEqual(len(working), 2)
+        # first_touch 是相对起点
+        self.assertEqual(working[0][2], 5_000)
+        self.assertEqual(working[1][2], 9_000)
+
+
+class TestPredict(unittest.TestCase):
+    def _hist(self, i, ts, fp, working):
+        return {"started_at": ts, "fingerprint": fp, "working": working}
+
+    def test_leakage_guard(self):
+        """未来样本绝不能被用来预测过去——这是离线指标最容易自欺的地方。"""
+        now = 1_700_000_000_000
+        fp = {"trigger": "unlock", "dow": 0, "bucket": 18, "net": "n",
+              "prev_app": "a.exe", "prev_res_type": "app", "app_seq": ["a.exe"]}
+        history = [self._hist(0, now + 1, fp, {999: 1000})]
+        self.assertEqual(predict(history, fp, now), [])
+
+    def test_identical_fingerprint_predicts(self):
+        now = 1_700_000_000_000
+        fp = {"trigger": "unlock", "dow": 0, "bucket": 18, "net": "n",
+              "prev_app": "a.exe", "prev_res_type": "app",
+              "app_seq": ["a.exe", "b.exe"]}
+        history = [
+            self._hist(i, now - (i + 1) * 86_400_000, fp, {1: 1000, 2: 2000})
+            for i in range(5)
+        ]
+        out = predict(history, fp, now)
+        self.assertTrue(out)
+        self.assertEqual(out[0].resource_id, 1)
+        self.assertIn("相似会话", out[0].explain)
+
+    def test_similarity_symmetric(self):
+        a = {"trigger": "unlock", "dow": 1, "bucket": 4, "net": "n",
+             "prev_app": "x.exe", "prev_res_type": "file", "app_seq": ["a", "b"]}
+        b = {"trigger": "unlock", "dow": 1, "bucket": 6, "net": "m",
+             "prev_app": "y.exe", "prev_res_type": "file", "app_seq": ["a", "c"]}
+        self.assertAlmostEqual(
+            similarity(a, b, 1000, 2000), similarity(b, a, 2000, 1000), places=9
+        )
+
+    def test_deterministic(self):
+        now = 1_700_000_000_000
+        fp = {"trigger": "unlock", "dow": 0, "bucket": 18, "net": "n",
+              "prev_app": "a.exe", "prev_res_type": "app", "app_seq": ["a.exe"]}
+        # 用不同的字典插入顺序构造，输出必须一致
+        history = [
+            self._hist(0, now - 1000, fp, {1: 10, 2: 20}),
+            self._hist(1, now - 86400_000, fp, {2: 10, 3: 20}),
+        ]
+        r1 = [(c.resource_id, round(c.p, 9)) for c in predict(history, fp, now)]
+        r2 = [(c.resource_id, round(c.p, 9)) for c in predict(history, fp, now)]
+        self.assertEqual(r1, r2)
+        # p 是"相似会话里用到它的加权占比"，落在 (0,1]，但总和不必为 1
+        for c in predict(history, fp, now):
+            self.assertGreater(c.p, 0.0)
+            self.assertLessEqual(c.p, 1.0)
+
+
+class TestSensors(unittest.TestCase):
+    def test_foreground_emits_on_transition_only(self):
+        from prestage.sensors import ForegroundSensor
+
+        cfg = _cfg()
+        sensor = ForegroundSensor(cfg)
+        a, b = "C:\\apps\\a.exe", "C:\\apps\\b.exe"
+        with mock.patch("prestage.win32api.foreground_process", return_value=(1, a)):
+            self.assertEqual(len(sensor.poll(1000)), 1)   # 首次建立基线
+            self.assertEqual(sensor.poll(2000), [])       # 没变，不产生事件
+        with mock.patch("prestage.win32api.foreground_process", return_value=(2, b)):
+            evs = sensor.poll(9000)
+        self.assertEqual(len(evs), 1)
+        self.assertEqual(evs[0].payload["app"], b)
+        self.assertEqual(evs[0].payload["dwell_ms"], 8000)
+
+    def test_recent_files_baseline_then_only_new(self):
+        from prestage.sensors import RecentFilesSensor
+
+        d = Path(tempfile.mkdtemp())
+        old = d / "旧文档.docx.lnk"
+        old.write_text("x", encoding="utf-8")
+        os.utime(old, (1_600_000_000, 1_600_000_000))
+
+        cfg = _cfg()
+        sensor = RecentFilesSensor(cfg)
+        sensor._dir = str(d)
+
+        now = 1_700_000_000_000
+        self.assertEqual(sensor.poll(now), [])            # 基线不回放历史
+
+        new = d / "新文档.docx.lnk"
+        new.write_text("x", encoding="utf-8")
+        now2 = int(time.time() * 1000)
+        os.utime(new, (now2 / 1000, now2 / 1000))
+
+        evs = sensor.poll(now2)
+        self.assertEqual([e.payload["name"] for e in evs], ["新文档.docx"])
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,270 @@
+"""命令行入口。
+
+用法：
+    python -m prestage doctor
+    python -m prestage run --minutes 30
+    python -m prestage analyze
+    python -m prestage replay
+    python -m prestage report
+    python -m prestage purge
+    python -m prestage wipe
+
+所有写入路径都在 --data-dir 下（默认 %LOCALAPPDATA%\\PreStage）。
+出网守卫在 main() 里无条件安装——没有"关掉它"的开关。
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+import time
+from pathlib import Path
+
+from . import doctor, episode, netguard, openloops, replay
+from .collector import Collector
+from .config import Config
+from .crypto import make_vault
+from .store import Store
+
+
+def _setup_console() -> None:
+    try:
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+        sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+
+
+def _make_cfg(args) -> Config:
+    cfg = Config(
+        data_dir=Path(args.data_dir).expanduser() if args.data_dir else
+        Config().data_dir,
+        encrypt=not args.insecure,
+        store_title_hash=getattr(args, "title_hash", False),
+        verbose=getattr(args, "verbose", False),
+    )
+    return cfg
+
+
+def _open(args) -> tuple[Config, Store]:
+    cfg = _make_cfg(args)
+    if cfg.encrypt:
+        vault = make_vault(True)          # 拿不到 DPAPI 会直接抛，fail closed
+    else:
+        vault = make_vault(False)
+    store = Store(cfg, vault).open()
+    return cfg, store
+
+
+# --------------------------------------------------------------------------
+def cmd_doctor(args) -> int:
+    cfg, store = _open(args)
+    try:
+        checks = doctor.run(cfg, store)
+        print(doctor.format_checks(checks))
+        if not doctor.all_ok(checks):
+            print("存在必须修的问题。")
+            return 2
+        return 0
+    finally:
+        store.close()
+
+
+def cmd_run(args) -> int:
+    cfg, store = _open(args)
+    try:
+        if store.is_insecure() and args.insecure:
+            print("⚠️  明文模式：库里没有任何加密。仅用于调试。", file=sys.stderr)
+        col = Collector(cfg, store)
+        minutes = args.minutes
+        print(f"采集开始：{minutes} 分钟，数据目录 {cfg.data_dir}")
+        stats = col.run(duration_s=minutes * 60 if minutes else None)
+        print(
+            f"采集结束：ticks={stats.ticks} events={stats.events} "
+            f"dropped={stats.dropped} errors={stats.errors}"
+        )
+        if stats.per_sensor:
+            for name, n in sorted(stats.per_sensor.items()):
+                print(f"  {name:<14} {n}")
+        return 0
+    finally:
+        store.close()
+
+
+def cmd_analyze(args) -> int:
+    cfg, store = _open(args)
+    try:
+        events = list(store.iter_events())
+        if not events:
+            print("库里没有事件。先跑 `run`。")
+            return 1
+        eps, working = episode.build(
+            events, cfg, lambda rtype, raw: store.upsert_resource(rtype, raw)
+        )
+        ids = store.replace_episodes(eps, working)
+        loops = openloops.rebuild(store)
+        print(
+            f"分析完成：{len(events)} 条事件 → {len(ids)} 个 episode，"
+            f"{len(working)} 条工作集，{loops} 条未闭合循环"
+        )
+        return 0
+    finally:
+        store.close()
+
+
+def cmd_replay(args) -> int:
+    cfg, store = _open(args)
+    try:
+        res = replay.evaluate(store)
+        if args.json:
+            print(json.dumps(res.as_dict(), ensure_ascii=False, indent=2))
+        else:
+            print(replay.format_report(res))
+        return 0 if res.passed else 3
+    finally:
+        store.close()
+
+
+def cmd_report(args) -> int:
+    cfg, store = _open(args)
+    try:
+        print(f"数据目录  {cfg.data_dir}")
+        print(f"事件总量  {store.event_count()} 条"
+              f"（留存 {cfg.raw_ttl_days} 天）")
+        print(f"加密      {store.meta('vault')}"
+              f"{'  ⚠️ 明文' if store.is_insecure() else ''}")
+        print()
+
+        loops = store.open_loops(limit=args.limit)
+        print(f"─ 未闭合的循环（近似）{len(loops)} 条 ─")
+        for _rid, label, ts, weight in loops:
+            when = time.strftime("%m-%d %H:%M", time.localtime(ts / 1000))
+            print(f"  {weight:5.2f}  {when}  {label}")
+        if not loops:
+            print("  （空）")
+        print()
+
+        print("─ 账本（最近 15 条）─")
+        for row in store.ledger_rows(15):
+            when = time.strftime("%m-%d %H:%M:%S", time.localtime(row["ts"] / 1000))
+            print(f"  {when}  {row['action']:<16} {row['detail']}")
+        print()
+        print("─ 说明 ─")
+        print("  报告只显示短标签，不显示完整路径（路径在库里，加密的）。")
+        return 0
+    finally:
+        store.close()
+
+
+def cmd_purge(args) -> int:
+    cfg, store = _open(args)
+    try:
+        result = store.purge()
+        print(
+            f"清除完成：事件 -{result['events_deleted']}，"
+            f"episode -{result['episodes_deleted']}"
+        )
+        return 0
+    finally:
+        store.close()
+
+
+def cmd_wipe(args) -> int:
+    cfg, store = _open(args)
+    try:
+        store.wipe()
+        print(f"已清空：{cfg.db_path}")
+        return 0
+    finally:
+        store.close()
+
+
+def cmd_export(args) -> int:
+    cfg, store = _open(args)
+    try:
+        out = {
+            "exported_at": int(time.time() * 1000),
+            "episodes": len(store.episodes()),
+            "resources": [
+                {"id": rid, "type": rtype, "label": label}
+                for rid, rtype, label in store.all_resources()
+            ],
+            "open_loops": [
+                {"label": label, "weight": w}
+                for _rid, label, _ts, w in store.open_loops(limit=200)
+            ],
+        }
+        text = json.dumps(out, ensure_ascii=False, indent=2)
+        if args.out:
+            Path(args.out).write_text(text, encoding="utf-8")
+            print(f"已导出到 {args.out}")
+        else:
+            print(text)
+        return 0
+    finally:
+        store.close()
+
+
+# --------------------------------------------------------------------------
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="prestage", description="预置层 M0：只采集、不打扰"
+    )
+    p.add_argument("--data-dir", default=None, help="数据目录")
+    p.add_argument("--insecure", action="store_true", help="关闭加密（仅调试）")
+    p.add_argument("--title-hash", action="store_true",
+                   help="存窗口标题的加盐哈希（默认完全不存）")
+    p.add_argument("--verbose", action="store_true")
+
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    sp = sub.add_parser("doctor", help="自检")
+    sp.set_defaults(func=cmd_doctor)
+
+    sp = sub.add_parser("run", help="采集")
+    sp.add_argument("--minutes", type=float, default=0, help="0 = 一直跑")
+    sp.set_defaults(func=cmd_run)
+
+    sp = sub.add_parser("analyze", help="切 episode / 建工作集 / 重建 open loops")
+    sp.set_defaults(func=cmd_analyze)
+
+    sp = sub.add_parser("replay", help="离线回放评估")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(func=cmd_replay)
+
+    sp = sub.add_parser("report", help="可读报告")
+    sp.add_argument("--limit", type=int, default=12)
+    sp.set_defaults(func=cmd_report)
+
+    sp = sub.add_parser("purge", help="按 TTL 清除")
+    sp.set_defaults(func=cmd_purge)
+
+    sp = sub.add_parser("wipe", help="彻底清空")
+    sp.set_defaults(func=cmd_wipe)
+
+    sp = sub.add_parser("export", help="导出派生数据")
+    sp.add_argument("--out", default=None)
+    sp.set_defaults(func=cmd_export)
+
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    _setup_console()
+    # 先装守卫，再做任何可能触发网络的事
+    netguard.install()
+    args = build_parser().parse_args(argv)
+    try:
+        return int(args.func(args))
+    except KeyboardInterrupt:
+        print("\n已中断。", file=sys.stderr)
+        return 130
+    except Exception as exc:
+        print(f"错误：{type(exc).__name__}: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

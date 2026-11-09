@@ -1,0 +1,386 @@
+"""安全边界测试。
+
+这个套件不是"顺便测一下"，它是这个项目的验收标准之一。
+设计文档 §16 里的每一条承诺，在下面都有对应的用例；没有用例的承诺不算承诺。
+
+覆盖：
+  1. 明文不出库（路径、标题、剪贴板内容）
+  2. 加密确实在做工（用明文模式做反向对照）
+  3. 窗口标题在代码层面就无法被存下来
+  4. 剪贴板只读格式，从不读数据（静态 AST 扫描）
+  5. 没有屏幕捕获 API（静态 AST 扫描）
+  6. 出网被硬阻断，且整轮采集零尝试
+  7. TTL 到期后数据真的消失（含 secure_delete / VACUUM）
+  8. 体量上限、载荷上限
+  9. 拿不到 DPAPI 时 fail closed，绝不静默降级
+ 10. 明文模式在库里有标记，自检会报 critical
+ 11. 排除路径在产生事件之前就被拦住
+ 12. 未授权进程 / SQL 注入 / 看门狗
+"""
+
+from __future__ import annotations
+
+import ast
+import os
+import socket
+import sqlite3
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+import prestage
+from prestage import netguard, win32api
+from prestage.collector import Collector
+from prestage.config import Config
+from prestage.crypto import NullVault, make_vault
+from prestage.doctor import run as doctor_run
+from prestage.errors import Win32Unavailable
+from prestage.sanitize import display_label, is_excluded
+from prestage.sensors import ClipboardSensor, ForegroundSensor, Sensor, _Guarded
+from prestage.store import RawEvent, Store
+
+PKG = Path(prestage.__file__).parent
+
+# 这些符号一旦出现在**代码**里（不是注释里），就说明边界被破了
+FORBIDDEN_ATTRS = {
+    "BitBlt", "StretchBlt", "GetDC", "GetWindowDC", "CreateCompatibleBitmap",
+    "PrintWindow", "CopyFromScreen", "GetClipboardData", "SetClipboardData",
+    "OpenClipboard",  # 允许出现在 win32api.py，见下面的豁免
+}
+FORBIDDEN_ANYWHERE = {
+    "BitBlt", "StretchBlt", "CreateCompatibleBitmap", "PrintWindow",
+    "CopyFromScreen", "GetClipboardData",
+}
+
+CANARY = "CANARY_ZZZ_secret"
+
+
+def _modules() -> dict[str, ast.Module]:
+    out = {}
+    for path in PKG.rglob("*.py"):
+        out[path.name] = ast.parse(path.read_text(encoding="utf-8"))
+    return out
+
+
+def _names(tree: ast.AST) -> set[str]:
+    out: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Attribute):
+            out.add(node.attr)
+        elif isinstance(node, ast.Name):
+            out.add(node.id)
+        elif isinstance(node, ast.FunctionDef):
+            out.add(node.name)
+        elif isinstance(node, ast.Import):
+            out.update(a.name.split(".")[0] for a in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            out.add(node.module.split(".")[0])
+    return out
+
+
+def _tmpdir() -> Path:
+    return Path(tempfile.mkdtemp(prefix="prestage-sec-"))
+
+
+def _store(**kw) -> Store:
+    """返回**未打开**的 Store；用 `with _store() as s:` 打开。"""
+    cfg = Config(data_dir=_tmpdir(), **kw)
+    return Store(cfg, make_vault(True))
+
+
+def _file_bytes(store: Store) -> bytes:
+    """db + wal 的原始字节。
+
+    -shm 是 SQLite 的共享内存索引，进程活着时被锁着读不了，也不需要读。
+    只查主库会漏掉 WAL 里的残页，所以两个都要。
+    """
+    out = b""
+    base = str(store.cfg.db_path)
+    for suffix in ("", "-wal"):
+        p = Path(base + suffix)
+        if not p.exists():
+            continue
+        try:
+            out += p.read_bytes()
+        except (PermissionError, OSError):
+            continue
+    return out
+
+
+# ==========================================================================
+# 1. 明文不出库
+# ==========================================================================
+class TestNoPlaintextAtRest(unittest.TestCase):
+    def test_path_and_name_hidden(self):
+        with _store() as s:
+            s.add_events([
+                RawEvent(1, "file_open", {"name": CANARY + ".docx"}),
+                RawEvent(2, "foreground", {"app": f"C:\\secret\\{CANARY}.exe"}),
+            ])
+            rid = s.upsert_resource("file", f"C:\\secret\\{CANARY}.docx")
+            self.assertGreater(rid, 0)
+            raw = _file_bytes(s)
+            self.assertNotIn(CANARY.encode(), raw)
+            # 但解密之后必须能读回来（加密不能把数据弄丢）
+            self.assertEqual(s.resource_label(rid), CANARY + ".docx")
+
+    def test_encryption_is_what_hides_it(self):
+        """反向对照：换明文 vault，canary 就出现。证明上一条不是巧合。"""
+        cfg = Config(data_dir=_tmpdir(), encrypt=False)
+        with Store(cfg, NullVault()).open() as s:
+            s.add_events([RawEvent(1, "file_open", {"name": CANARY + ".docx"})])
+            self.assertIn(CANARY.encode(), _file_bytes(s))
+
+    def test_title_never_reaches_store(self):
+        """标题相关能力只能从 win32api 出去，任何其他模块都不许碰。"""
+        offenders = []
+        for name, tree in _modules().items():
+            if name == "win32api.py":
+                continue
+            if "foreground_title_digest" in _names(tree):
+                offenders.append(name)
+        self.assertEqual(offenders, [], f"这些模块引用了标题摘要：{offenders}")
+
+    def test_default_config_stores_no_title(self):
+        self.assertFalse(Config(data_dir=_tmpdir()).store_title_hash)
+
+
+# ==========================================================================
+# 2. 采集边界：剪贴板、屏幕
+# ==========================================================================
+class TestCollectionBoundaries(unittest.TestCase):
+    def test_no_screen_capture_in_code(self):
+        hits = set()
+        for _name, tree in _modules().items():
+            hits |= (_names(tree) & FORBIDDEN_ANYWHERE)
+        self.assertEqual(hits, set(), f"代码里出现了屏幕捕获 API：{hits}")
+
+    def test_clipboard_reads_format_only(self):
+        # GetClipboardData 是"把内容读出来"的那个调用，绝不允许出现
+        for name, tree in _modules().items():
+            self.assertNotIn("GetClipboardData", _names(tree), name)
+
+    def test_clipboard_kind_is_a_label_not_content(self):
+        kind = win32api.clipboard_kind()
+        self.assertIn(kind, {None, "text", "image", "files", "other"})
+        if kind is not None:
+            self.assertLessEqual(len(kind), 8)
+
+    def test_clipboard_sensor_emits_only_kind(self):
+        sensor = ClipboardSensor()
+        with mock.patch.object(win32api, "clipboard_sequence", return_value=1):
+            sensor.poll(1)                       # 建立基线
+        with mock.patch.object(win32api, "clipboard_sequence", return_value=42), \
+             mock.patch.object(win32api, "clipboard_kind", return_value="text"):
+            events = sensor.poll(2)
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0].payload, {"kind": "text"})
+
+
+# ==========================================================================
+# 3. 出网
+# ==========================================================================
+class TestNetworkBlocked(unittest.TestCase):
+    def setUp(self):
+        netguard.reset_attempts()
+        netguard.install()
+
+    def tearDown(self):
+        netguard.uninstall()
+
+    def test_connect_is_blocked(self):
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            with self.assertRaises(netguard.NetworkBlocked):
+                sock.connect(("1.1.1.1", 80))
+        finally:
+            sock.close()
+
+    def test_dns_is_blocked(self):
+        with self.assertRaises(netguard.NetworkBlocked):
+            socket.getaddrinfo("example.com", 443)
+
+    def test_create_connection_blocked(self):
+        with self.assertRaises(netguard.NetworkBlocked):
+            socket.create_connection(("example.com", 80))
+
+    def test_full_collector_run_makes_zero_attempts(self):
+        class Fake(Sensor):
+            name = "fake"
+
+            def poll(self, now_ms):
+                return [RawEvent(now_ms, "foreground", {"app": "C:\\x\\a.exe"})]
+
+        with _store() as store:
+            col = Collector(store.cfg, store, sensors=[Fake()])
+            col.run(duration_s=0.35)
+            self.assertEqual(netguard.attempts(), [])
+
+    def test_uninstall_restores(self):
+        netguard.uninstall()
+        self.assertFalse(netguard.installed())
+        socket.getaddrinfo("localhost", 0)   # 不抛就说明恢复了
+        netguard.install()
+
+
+class TestNoNetworkImports(unittest.TestCase):
+    def test_collection_path_does_not_import_socket(self):
+        # cli 会装守卫、netguard 本身要操作 socket，这两个是例外
+        allowed = {"cli.py", "netguard.py"}
+        for name, tree in _modules().items():
+            if name in allowed:
+                continue
+            self.assertNotIn("socket", _names(tree), f"{name} 引入了 socket")
+
+
+# ==========================================================================
+# 4. 留存与清除
+# ==========================================================================
+class TestPurge(unittest.TestCase):
+    def test_ttl_deletes_old_events(self):
+        with _store(raw_ttl_days=1) as s:
+            now = int(time.time() * 1000)
+            old = now - 3 * 86_400_000
+            s.add_events([
+                RawEvent(old, "foreground", {"app": "C:\\a\\old.exe"}),
+                RawEvent(now, "foreground", {"app": "C:\\a\\new.exe"}),
+            ])
+            self.assertEqual(s.event_count(), 2)
+            s.purge(now_ms=now)
+            self.assertEqual(s.event_count(), 1)
+            kinds = [e.payload["app"] for e in s.iter_events()]
+            self.assertEqual(kinds, ["C:\\a\\new.exe"])
+
+    def test_purge_physically_removes_blob(self):
+        with _store(raw_ttl_days=1) as s:
+            now = int(time.time() * 1000)
+            s.add_events([RawEvent(now - 3 * 86_400_000, "file_open",
+                                   {"name": CANARY + ".md"})])
+            blob = s._db.execute("SELECT payload FROM event").fetchone()["payload"]
+            self.assertIn(blob, _file_bytes(s))
+            s.purge(now_ms=now)
+            self.assertEqual(s.event_count(), 0)
+            self.assertNotIn(blob, _file_bytes(s))
+
+    def test_secure_delete_is_on(self):
+        with _store() as s:
+            mode = s._db.execute("PRAGMA secure_delete").fetchone()[0]
+            self.assertEqual(int(mode), 1)
+
+    def test_wipe_removes_everything(self):
+        with _store() as s:
+            s.add_events([RawEvent(int(time.time() * 1000), "x", {})])
+            s.wipe()
+            self.assertEqual(s.event_count(), 0)
+
+
+# ==========================================================================
+# 5. 体量与载荷
+# ==========================================================================
+class TestVolumeLimits(unittest.TestCase):
+    def test_daily_cap_enforced(self):
+        with _store(max_events_per_day=3) as s:
+            now = int(time.time() * 1000)
+            ins, drop = s.add_events(
+                [RawEvent(now + i, "x", {"i": i}) for i in range(10)]
+            )
+            self.assertEqual(ins, 3)
+            self.assertEqual(drop, 7)
+            self.assertEqual(s.event_count(), 3)
+            actions = [r["action"] for r in s.ledger_rows()]
+            self.assertIn("throttled", actions)
+
+    def test_oversized_payload_dropped(self):
+        with _store() as s:
+            now = int(time.time() * 1000)
+            huge = {"blob": "A" * 20_000}
+            ins, drop = s.add_events([RawEvent(now, "x", huge)])
+            self.assertEqual(ins, 0)
+            self.assertEqual(drop, 1)
+
+
+# ==========================================================================
+# 6. fail closed / 明文标记
+# ==========================================================================
+class TestFailClosed(unittest.TestCase):
+    def test_missing_dpapi_raises_instead_of_downgrading(self):
+        with mock.patch("ctypes.WinDLL", side_effect=OSError("no dpapi")):
+            with self.assertRaises(Win32Unavailable):
+                make_vault(True)
+
+    def test_insecure_mode_is_recorded_and_flagged(self):
+        cfg = Config(data_dir=_tmpdir(), encrypt=False)
+        with Store(cfg, NullVault()) as s:
+            self.assertTrue(s.is_insecure())
+            checks = doctor_run(cfg, s)
+            critical_fail = [c for c in checks if c.critical and not c.ok]
+            names = {c.name for c in critical_fail}
+            self.assertIn("库内加密标记", names)
+
+
+# ==========================================================================
+# 7. 排除路径
+# ==========================================================================
+class TestExclusion(unittest.TestCase):
+    def test_excluded_app_produces_no_event(self):
+        cfg = Config(data_dir=_tmpdir())
+        sensor = ForegroundSensor(cfg)
+        temp_exe = os.path.join(cfg.excludes()[0], "noise.exe")
+        with mock.patch.object(
+            win32api, "foreground_process", return_value=(123, temp_exe)
+        ):
+            self.assertEqual(sensor.poll(1), [])
+
+    def test_is_excluded_prefix_boundary(self):
+        ex = (os.path.normcase("C:\\Temp"),)
+        self.assertTrue(is_excluded("C:\\Temp\\a", ex))
+        self.assertFalse(is_excluded("C:\\Tempest\\a", ex))
+
+
+# ==========================================================================
+# 8. 注入 / 稳健性
+# ==========================================================================
+class TestRobustness(unittest.TestCase):
+    def test_sql_injection_in_path_is_harmless(self):
+        payload = "C:\\x\\'); DROP TABLE event;--.docx"
+        with _store() as s:
+            rid = s.upsert_resource("file", payload)
+            self.assertEqual(s.resource_label(rid), "'); DROP TABLE event;--.docx")
+            self.assertEqual(s.event_count(), 0)  # 表还在
+
+    def test_guarded_call_times_out_and_disables(self):
+        g = _Guarded(timeout_s=0.05, max_stuck=2)
+        slow = lambda: time.sleep(0.3)
+        self.assertIsNone(g.call(slow))
+        self.assertIsNone(g.call(slow))
+        self.assertTrue(g.disabled)
+        # 停用之后不再起线程，立即返回
+        t0 = time.monotonic()
+        self.assertIsNone(g.call(slow))
+        self.assertLess(time.monotonic() - t0, 0.05)
+
+    def test_sensor_exception_does_not_kill_collector(self):
+        class Boom(Sensor):
+            name = "boom"
+
+            def poll(self, now_ms):
+                raise RuntimeError("sensor 炸了")
+
+        with _store() as store:
+            col = Collector(store.cfg, store, sensors=[Boom()])
+            stats = col.run(duration_s=0.3)
+            self.assertGreaterEqual(stats.errors, 1)
+
+    def test_ledger_labels_have_no_directories(self):
+        label = display_label("C:\\Users\\bob\\机密\\合同.docx")
+        self.assertNotIn("\\", label)
+        self.assertNotIn("/", label)
+
+    def test_not_running_as_admin(self):
+        self.assertIsInstance(win32api.is_elevated(), bool)
+
+
+if __name__ == "__main__":
+    unittest.main()

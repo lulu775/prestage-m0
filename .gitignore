@@ -1,0 +1,14 @@
+# 运行产物
+__pycache__/
+*.py[cod]
+*.db
+*.db-wal
+*.db-shm
+.prestage*/
+.venv/
+venv/
+
+# 编辑器
+.vscode/
+.idea/
+*.swp
