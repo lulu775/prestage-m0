@@ -42,7 +42,7 @@ class TestSoak(unittest.TestCase):
     def test_purge_keeps_db_bounded(self):
         with self._store() as s:
             report = soak.run(s, ticks=1_200, purge_every=300)
-            self.assertGreaterEqual(report.purges, 0)
+            self.assertEqual(report.purges, 3)   # 1200 ticks / 每 300 一次
             # 1200 条事件，加密后也就几百 KB；超过 8MB 说明有东西没被清
             self.assertLess(report.db_bytes, 8 * 1024 * 1024)
 

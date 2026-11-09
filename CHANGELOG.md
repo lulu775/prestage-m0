@@ -1,5 +1,90 @@
 # 变更记录
 
+# 变更记录
+
+## v0.3 — 2026-11-09
+
+第二轮自审：把"承诺"逐条拿去问代码，修掉 19 处真实缺陷（12 处行为 + 7 处安全/可用性）。测试 84 → 106，全绿。
+
+### 修复（会改变行为）
+
+- **每日上限跨进程失效** — `add_events` 把内存缓存 `_day_counts` 当基数，
+  进程重启后从 0 开始，5000/天 实际退化成"每进程 5000"。现在基数永远来自
+  SQLite 的当日计数，缓存只做加速；`purge()` 清缓存后也不会放宽上限，
+  `wipe()` 换库后会重新加载（旧代码里这两种情况分别导致上限失效/当天写不进）。
+- **`exc_info` 泄漏** — `RedactingFilter` 只脱敏 `msg`，`logger.exception()` 的
+  异常消息和 traceback 会原样输出。现在先渲染 `exc_info`/`stack_info` 再脱敏，
+  并清空 `exc_info` 防止下游重新渲染；`C:/...` 正斜杠路径也纳入正则。
+- **UDP 出网旁路** — 守卫只拦 `connect`，`sendto` 不 connect 也能发包，实测
+  `sendto(("1.1.1.1", 53))` 直接成功且 `attempts()==[]`。补 `sendto` /
+  `sendmsg` / `gethostbyaddr` / `getnameinfo`。
+- **只含 lock 的 episode** — gap 触发 flush 后仍把 lock 塞进新段，产出一个
+  只有锁屏事件的 episode，下一段的 `prev_app` 指向它导致特征丢失。现在锁屏
+  先于 gap 判断：空档早就结束时只收尾旧段，不把 1 小时空白并进 episode。
+- **存储异常杀死采集器** — `_flush` 没捕获 `store.add_events` 的异常，磁盘满
+  时 `step()`/`run()` 直接抛出。现在只丢本批、`errors += 1`、继续跑；
+  `run()` 的收尾账本也单独保护，避免掩盖原始异常。
+- **`run()` 不重置 `_stop`** — `stop()` 后再次 `run()` 会立刻退出，看起来像
+  "什么都没发生"。现在 `run()` 开头 `_stop.clear()`。
+- **`max_queue` 是死配置** — docstring 宣称"有界队列"，实际单拍事件无上限。
+  现在 `_tick` 按 `HARD_CAPS["max_queue"]` 截断，超出计入 `dropped`。
+- **配置校验漏 NaN/0** — `nan < 0.25` 为 False，`clipboard_poll_s=0`、
+  `recent_files_poll_s=0` 都能通过。现在统一检查"有限且 ≥ 0.25"。
+- **Recent 重复 emit** — `_seen` 只在首轮建基线，之后完全不用；同一个 `.lnk`
+  在连续轮询里反复产生 `file_open`。现在按 `(name, mtime)` 记账，同一 mtime
+  只发一次，被更新的快捷方式仍会发。
+- **`soak` 的 purges 恒 0** — 循环里直接调 `store.purge()`，却汇报
+  `col.stats.purges`；库体积还把 WAL 算进去，close 时又被截断。现在自己计数，
+  量体积前先 checkpoint。
+- **`replay` 的 pool 用错** — `min(pool_k, i)` 用的是历史条数，不是实际打分池；
+  改为 `preds[0].pool`。
+- **`doctor` 的 `under_user` 前缀误判** — `...LocalEvil` 会被当成
+  `...Local` 的子目录。改成按路径分隔符判断边界。
+
+### 修复（安全 / 可用性）
+
+- **库文件 ACL 只验不改** — 打开时只对目录 harden，db 文件仅 verify 且失败只
+  记 `fail:`。现在显式 harden 文件并 verify，真的漏了拒绝启动。
+- **DACL 校验 fail open** — `verify()` 在拿不到当前用户 SID 时直接跳过比较，
+  `describe()` 读不出 SID 时也会因为列表为空而放行。现在两种情况都返回失败。
+- **schema 静默混用** — `schema_version` 只写不校验。现在打开时比对，
+  不匹配直接拒绝，并提示备份/删库。
+- **`doctor` 在库打不开时先崩 / 假阴性** — `cmd_doctor` 先 `_open()`，DPAPI
+  不可用时自己的"静态加密"检查永远跑不到；修掉崩溃后，又因为跳过库内检查而
+  报"全部正常"。现在捕获打开错误、插入 critical 的"存储可打开"结论，继续跑
+  其余自检并返回 2。
+- **`export` 无明文警告** — 导出的是解密后的资源标签，现在先向 stderr 警告。
+- **`--title-hash` 是死开关** — 配置字段、CLI 参数、doctor 检查都在，但没有
+  任何代码消费它；删掉开关/字段/假检查，保留 `foreground_title_digest()` 作为
+  唯一出口与"没人调用它"的 AST 测试。
+- **README / run_tests 硬编码他人机器路径** — 改为 `PRESTAGE_PYTHON` / PATH
+  检测，README 用 `(Get-Location).Path`。
+
+### 新增
+
+- `Store.checkpoint()`：显式 checkpoint，供长跑统计与 `close()` 复用。
+- `tools/smoke_netguard.py` 覆盖 6 条出网路径（含 UDP / 反查）。
+- 22 条回归用例：上限跨重启/purge/wipe、异常栈脱敏、UDP、schema、采集器韧性、
+  Recent 去重、lock+gap、配置 NaN、pool 统计、doctor 打开失败、ACL fail closed。
+
+### 破坏性变更
+
+- `Config` 不再接受 `store_title_hash`；`--title-hash` 已删除。
+- `Store.open()` 在 schema 不匹配或库文件 ACL 泄露时抛 `SecurityViolation`。
+- 所有 `*_poll_s` 必须 ≥ 0.25 且有限；`purge_interval_h=nan` 被拒。
+- `soak` 的 `db_bytes` 现在只算主库（checkpoint 后），不再含 WAL。
+
+### 实测
+
+```
+长跑 20000 tick（3.3s，~6100 tick/s；单日上限 5000 生效，实际入库 1 万条）
+  句柄   158 → 166   (+8)
+  工作集 23.9MB → 27.1MB  (+3.2MB)
+  线程   1 → 1
+  库体积 4.39MB（约 459 B/条）
+
+---
+
 ## v0.2 — 2026-11-09
 
 修掉 v0.1 交付时自己列出的五个短板。测试 55 → 84，全绿。

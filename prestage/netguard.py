@@ -4,7 +4,8 @@
 
 做法：进程一启动就把 socket 的出网入口全部换成抛异常。
 这样即使将来某个依赖偷偷联网，也会当场炸掉而不是悄悄上传。
-（DNS 也拦——域名本身就能泄漏"你在查什么"。）
+（DNS 也拦——域名本身就能泄漏"你在查什么"；UDP 的 sendto/sendmsg 不经过
+connect，同样是一个完整的出网通道，必须单独堵。）
 
 注意：这里只拦"往外连"，不拦本地回环之外的任何东西——因为它什么都不放行。
 """
@@ -44,16 +45,23 @@ def install() -> None:
     targets = [
         (socket.socket, "connect", "socket.connect"),
         (socket.socket, "connect_ex", "socket.connect_ex"),
+        # UDP 不 connect 也能直接发；只拦 connect 会留下一条完整的出网旁路
+        (socket.socket, "sendto", "socket.sendto"),
+        (socket.socket, "sendmsg", "socket.sendmsg"),
         (socket, "create_connection", "socket.create_connection"),
         (socket, "getaddrinfo", "socket.getaddrinfo"),
         (socket, "gethostbyname", "socket.gethostbyname"),
+        # 反查同样会把 IP（以及查询内容）送到 DNS 服务器
+        (socket, "gethostbyaddr", "socket.gethostbyaddr"),
+        (socket, "getnameinfo", "socket.getnameinfo"),
     ]
     for obj, attr, label in targets:
         try:
-            _orig.append((obj, attr, getattr(obj, attr)))
+            original = getattr(obj, attr)
             setattr(obj, attr, _deny(label))
-        except (AttributeError, TypeError):
+        except (AttributeError, TypeError, OSError):
             continue
+        _orig.append((obj, attr, original))
     _installed = True
 
 

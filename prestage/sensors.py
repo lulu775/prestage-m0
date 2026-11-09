@@ -94,6 +94,10 @@ class ForegroundSensor(Sensor):
             return []
         _pid, path = cur
         if is_excluded_path(path, self._excludes):
+            # 排除应用既不产生事件，也不能"占住"上一个应用的位置：
+            # 否则切回原应用时不会被识别成新切换，整个排除时段还会被
+            # 算进上一个应用的 dwell。清空基线，回来时重新开一段。
+            self._last_path = None
             return []
 
         if self._last_path is None:
@@ -234,7 +238,9 @@ class RecentFilesSensor(Sensor):
         self._dir = os.path.join(
             os.environ.get("APPDATA", ""), "Microsoft", "Windows", "Recent"
         )
-        self._seen: dict[str, int] | None = None
+        # name -> 已处理过的 .lnk mtime(ms)。基线快照也记在这里：
+        # 同一 mtime 只允许产出一条事件，重复轮询不能重复 emit。
+        self._last_emit: dict[str, int] | None = None
         self._emit_from = 0
         self._excludes = cfg.excludes()
         self._resolve = True
@@ -268,21 +274,26 @@ class RecentFilesSensor(Sensor):
 
     def poll(self, now_ms: int) -> list[RawEvent]:
         entries = self._scan()
-        if self._seen is None:
+        if self._last_emit is None:
             # 首次快照只建立基线，不回放历史——否则第一次启动会灌进几百条噪音
-            self._seen = entries
+            self._last_emit = dict(entries)
             self._emit_from = now_ms
             return []
 
         cutoff = self._emit_from - self.SLACK_MS
         fresh = [
-            (name, mtime) for name, mtime in entries.items() if mtime >= cutoff
+            (name, mtime)
+            for name, mtime in entries.items()
+            if mtime >= cutoff and mtime > self._last_emit.get(name, -1)
         ]
         self._emit_from = now_ms
         fresh.sort(key=lambda x: x[1])
+        fresh = fresh[-self.MAX_EMIT:]
 
         events = []
-        for name, _mtime in fresh[-self.MAX_EMIT:]:
+        for name, mtime in fresh:
+            # 先记账再解析：同一个 .lnk 即使解析失败，也不该在每轮轮询里重试
+            self._last_emit[name] = mtime
             target = self._target_of(name)
             if target:
                 if is_excluded_path(target, self._excludes):
@@ -292,6 +303,10 @@ class RecentFilesSensor(Sensor):
                 if is_excluded_path(name, self._excludes):
                     continue
                 events.append(RawEvent(now_ms, "file_open", {"name": name}))
+        # 只保留当前仍存在的 .lnk，避免字典随着时间无限增长
+        self._last_emit = {
+            name: mtime for name, mtime in self._last_emit.items() if name in entries
+        }
         return events
 
 

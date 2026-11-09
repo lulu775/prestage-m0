@@ -24,7 +24,9 @@ from prestage.sanitize import (
     resource_key,
     route_resource,
 )
-from prestage.store import RawEvent
+from prestage.crypto import make_vault
+from prestage.sensors import RecentFilesSensor
+from prestage.store import RawEvent, Store
 
 
 def _cfg(**kw) -> Config:
@@ -53,8 +55,10 @@ class TestConfigCaps(unittest.TestCase):
     def test_defaults_are_safe(self):
         cfg = _cfg()
         self.assertTrue(cfg.encrypt)
-        self.assertFalse(cfg.store_title_hash)
+        # 0.3 的边界是"代码里没有存标题的入口"：不是关门落锁，而是根本没有门
+        self.assertFalse(hasattr(cfg, "store_title_hash"))
         self.assertLessEqual(cfg.raw_ttl_days, 7)
+        self.assertGreaterEqual(cfg.poll_interval_s, 0.25)
 
     def test_data_dir_auto_excluded(self):
         cfg = _cfg()
@@ -278,6 +282,139 @@ class TestSensors(unittest.TestCase):
         for ret, expected in cases:
             with mock.patch.object(win32api, "foreground_process", return_value=ret):
                 self.assertEqual(win32api.desktop_state(), expected, ret)
+
+
+
+
+# --------------------------------------------------------------------------
+# 0.3 回归：配置校验 / 切分边界 / Recent 去重 / 单日上限的持久性
+# --------------------------------------------------------------------------
+class TestConfigValidation(unittest.TestCase):
+    """NaN 也必须被拦：`nan < 0.25` 是 False，会骗过朴素的比较。"""
+
+    def test_nan_poll_interval_rejected(self):
+        with self.assertRaises(ConfigError):
+            Config(data_dir=Path("x"), poll_interval_s=float("nan"))
+
+    def test_zero_recent_files_poll_rejected(self):
+        with self.assertRaises(ConfigError):
+            Config(data_dir=Path("x"), recent_files_poll_s=0.0)
+
+    def test_zero_clipboard_poll_rejected(self):
+        with self.assertRaises(ConfigError):
+            Config(data_dir=Path("x"), clipboard_poll_s=0.0)
+
+    def test_nan_purge_interval_rejected(self):
+        with self.assertRaises(ConfigError):
+            Config(data_dir=Path("x"), purge_interval_h=float("nan"))
+
+
+class TestEpisodeEdges(unittest.TestCase):
+    def setUp(self):
+        self.cfg = _cfg(idle_gap_min=15)
+
+    def test_lock_after_gap_does_not_create_lock_only_episode(self):
+        base = 1_700_000_000_000
+        evs = [
+            RawEvent(base, "foreground", {"app": "C:/a/x.exe"}),
+            RawEvent(base + 3_600_000, "lock", {}),
+            RawEvent(base + 3_700_000, "foreground", {"app": "C:/a/y.exe"}),
+        ]
+        drafts = segment(evs, self.cfg)
+        self.assertEqual(len(drafts), 2)
+        # 锁到达时已经空了 1 小时：它只结束旧段，不进入旧段
+        self.assertEqual([e.kind for e in drafts[0].events], ["foreground"])
+        self.assertEqual(drafts[0].ended_at, base)
+        self.assertEqual([e.kind for e in drafts[1].events], ["foreground"])
+
+        eps, _ = build(evs, self.cfg, lambda t, r: 1)
+        # 下一段的 prev 必须指向真正的前一段，而不是一个只含 lock 的空壳
+        self.assertEqual(eps[1]["fingerprint"]["prev_app"], "x.exe")
+        self.assertEqual(eps[1]["fingerprint"]["prev_res_type"], "app")
+
+    def test_network_context_is_inherited_across_episodes(self):
+        base = 1_700_000_000_000
+        evs = [
+            RawEvent(base, "unlock", {}),
+            RawEvent(base + 1_000, "network_change", {"net": "net:home"}),
+            RawEvent(base + 2_000, "foreground", {"app": "C:/a/a.exe"}),
+            # 40 分钟空档：切出新 episode，但网络没变，指纹应继承
+            RawEvent(base + 2_400_000, "foreground", {"app": "C:/a/b.exe"}),
+        ]
+        eps, _ = build(evs, self.cfg, lambda t, r: 1)
+        self.assertEqual(len(eps), 2)
+        self.assertEqual(eps[0]["fingerprint"]["net"], "net:home")
+        self.assertEqual(eps[1]["fingerprint"]["net"], "net:home")
+
+
+class TestRecentFilesDedup(unittest.TestCase):
+    def test_same_mtime_emits_once(self):
+        d = Path(tempfile.mkdtemp(prefix="prestage-recent-"))
+        target = d / "a.lnk"
+        target.write_bytes(b"")
+        sensor = RecentFilesSensor(_cfg())
+        sensor._dir = str(d)
+        sensor._resolve = False
+        now = int(time.time() * 1000)
+
+        self.assertEqual(sensor.poll(now), [])          # 首轮只建基线
+        self.assertEqual(sensor.poll(now + 250), [])    # 同 mtime 不重复
+        # 同一个 .lnk 被更新：必须再产生一条事件
+        os.utime(target, (now / 1000 + 5, now / 1000 + 5))
+        self.assertEqual(len(sensor.poll(now + 600)), 1)
+
+
+class TestStoreLimits(unittest.TestCase):
+    """单日上限的真相必须在库里，而不是进程内的一个字典。"""
+
+    @staticmethod
+    def _noon_ms() -> int:
+        from datetime import datetime
+
+        return int(
+            datetime.now().replace(hour=12, minute=0, second=0,
+                                   microsecond=0).timestamp() * 1000
+        )
+
+    def test_cap_survives_reopen(self):
+        cfg = Config(data_dir=Path(tempfile.mkdtemp()), max_events_per_day=3)
+        vault = make_vault(True)
+        base = self._noon_ms()
+        with Store(cfg, vault) as s:
+            ins, drop = s.add_events([RawEvent(base + i, "x", {}) for i in range(3)])
+            self.assertEqual((ins, drop), (3, 0))
+        # 模拟进程重启：新连接必须从库里的计数继续，而不是从 0 开始
+        with Store(cfg, vault) as s:
+            self.assertEqual(s.add_events([RawEvent(base + 10, "x", {})]), (0, 1))
+            self.assertEqual(s.event_count(), 3)
+
+    def test_cap_survives_purge(self):
+        cfg = Config(data_dir=Path(tempfile.mkdtemp()), max_events_per_day=3)
+        base = self._noon_ms()
+        with Store(cfg, make_vault(True)) as s:
+            s.add_events([RawEvent(base + i, "x", {}) for i in range(3)])
+            s.purge(now_ms=base)      # 事件还没过期，计数不能被清空
+            self.assertEqual(s.add_events([RawEvent(base + 10, "x", {})]), (0, 1))
+            self.assertEqual(s.event_count(), 3)
+
+    def test_cap_resets_after_wipe(self):
+        cfg = Config(data_dir=Path(tempfile.mkdtemp()), max_events_per_day=2)
+        base = self._noon_ms()
+        with Store(cfg, make_vault(True)) as s:
+            s.add_events([RawEvent(base + i, "x", {}) for i in range(2)])
+            s.wipe()               # 换了库文件，旧计数必须失效
+            self.assertEqual(
+                s.add_events([RawEvent(base + i, "x", {}) for i in range(2)]),
+                (2, 0),
+            )
+
+    def test_upsert_is_committed_on_close(self):
+        cfg = Config(data_dir=Path(tempfile.mkdtemp()))
+        with Store(cfg, make_vault(True)) as s:
+            rid = s.upsert_resource("file", "C:/a/b.docx")
+            label = s.resource_label(rid)
+        with Store(cfg, make_vault(True)) as s:
+            self.assertEqual(s.resource_label(rid), label)
 
 
 if __name__ == "__main__":

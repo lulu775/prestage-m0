@@ -57,6 +57,20 @@ def segment(events: list[RawEvent], cfg: Config) -> list[EpisodeDraft]:
         trigger = "resume"
 
     for ev in events:
+        # 锁屏先处理：它就是"这一段结束"的信号。若先做 gap 判断再 append，
+        # 会产出一个只含 lock 的 episode，并让下一段的 prev 指向它
+        # （prev_app / prev_res_type 全部丢失）。
+        if ev.kind == "lock":
+            if cur:
+                if ev.ts - cur[-1].ts > gap_ms:
+                    # 空档早就结束了这一段，锁只是补一个句号：不要把 1 小时
+                    # 的空白并进 episode，更不要让它把上一段拖长。
+                    flush(cur[-1].ts)
+                else:
+                    cur.append(ev)
+                    flush(ev.ts)
+            continue
+
         if cur and ev.kind == "unlock":
             flush(cur[-1].ts)
             trigger = "unlock"
@@ -66,15 +80,12 @@ def segment(events: list[RawEvent], cfg: Config) -> list[EpisodeDraft]:
 
         cur.append(ev)
 
-        if ev.kind == "lock":
-            flush(ev.ts)
-
     flush(cur[-1].ts if cur else 0)
     return drafts
 
 
 def _fingerprint(
-    draft: EpisodeDraft, prev: EpisodeDraft | None
+    draft: EpisodeDraft, prev: EpisodeDraft | None, prev_net: str | None = None
 ) -> dict:
     dt = datetime.fromtimestamp(draft.started_at / 1000)
     net = None
@@ -82,6 +93,10 @@ def _fingerprint(
         if ev.kind == "network_change":
             net = ev.payload.get("net")
             break
+    if net is None:
+        # network_change 只在"变网"时产生，绝大多数 episode 里没有这条事件。
+        # 不继承上一次已知的网络，W_NET 会永远打 0 分，等于这个特征不存在。
+        net = prev_net
 
     prev_app = None
     prev_res_type = None
@@ -125,9 +140,12 @@ def build(
     episodes: list[dict] = []
     working: list[tuple] = []
 
+    prev_net: str | None = None
     for idx, draft in enumerate(drafts):
         prev = drafts[idx - 1] if idx > 0 else None
-        fp = _fingerprint(draft, prev)
+        fp = _fingerprint(draft, prev, prev_net)
+        if fp["net"] is not None:
+            prev_net = fp["net"]
 
         # 工作集：本 episode 里第一次被碰到的资源，按时间排序
         seen: dict[tuple[str, str], int] = {}

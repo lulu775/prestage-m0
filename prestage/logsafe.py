@@ -7,7 +7,7 @@
 三层防御：
   1. 异常消息只带**类型名**，不带数据（在 collector 里做）
   2. 日志统一过 RedactingFilter，路径/URL/长哈希一律替换成占位符
-  3. 兜底的正则：宁可多抹，不可漏抹
+  3. 兜底的正则：宁可多抹，不可漏抹（含 exc_info / stack_info / 正斜杠路径）
 """
 
 from __future__ import annotations
@@ -15,10 +15,10 @@ from __future__ import annotations
 import logging
 import re
 
-# 盘符路径 / UNC 路径：一路吃到行尾、引号、或分隔符为止。
-# 故意抹得比需要的多——"Program Files" 这种带空格的路径如果只抹到空格，
-# 就会漏出半个目录名。
-_PATH_RE = re.compile(r'(?:[A-Za-z]:\\|\\\\[^\\\s]+\\|\\\\)[^\r\n"\'|,;]*')
+# 盘符路径（C:\ 或 C:/）、UNC 路径（\\server\share）、以及裸反斜杠路径。
+# 尾部一路吃到行尾、引号或分隔符：宁可抹掉半句话，也不漏半个目录名。
+# 正斜杠路径也必须认：Python 在 Windows 上打印异常时经常给 C:/... 形式。
+_PATH_RE = re.compile(r'(?:[A-Za-z]:[\\/]|\\\\[^\\\s]+[\\/]|\\)[^\r\n"\'|,;]*')
 _URL_RE = re.compile(r"https?://[^\s\"'<>]+", re.IGNORECASE)
 _HEX_RE = re.compile(r"\b[0-9a-fA-F]{32,}\b")
 
@@ -44,8 +44,17 @@ class RedactingFilter(logging.Filter):
             message = str(record.msg)
         record.msg = redact(message)
         record.args = ()
+
+        # exc_info 是独立的泄漏口：只改 msg 的时候，logger.exception(...)
+        # 仍会把异常消息与栈里的路径原样写出去。这里先渲染成文本再脱敏，
+        # 然后清掉 exc_info，避免下游 Formatter 用原始元组重新渲染一遍。
+        if record.exc_info and not record.exc_text:
+            record.exc_text = logging.Formatter().formatException(record.exc_info)
         if record.exc_text:
             record.exc_text = redact(record.exc_text)
+        if record.stack_info:
+            record.stack_info = redact(record.stack_info)
+        record.exc_info = None
         return True
 
 

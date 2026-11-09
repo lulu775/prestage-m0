@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -43,6 +44,19 @@ def _expand(p: str) -> str:
     return os.path.normcase(os.path.expandvars(os.path.expanduser(p)))
 
 
+def _is_finite_number(value: object) -> bool:
+    """True only for real, finite numbers.
+
+    `float("nan") < 0.25` 是 False，所以单靠 `<` 比较会把 NaN 当成合法值
+    混进采集循环，最后表现成"探针永远不触发"或"队列永不排空"。
+    """
+    return (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and math.isfinite(value)
+    )
+
+
 @dataclass(frozen=True)
 class Config:
     # ---- 存储 ----
@@ -67,7 +81,6 @@ class Config:
     # ---- 隐私开关 ----
     encrypt: bool = True
     harden_acl: bool = True             # 数据目录改成"仅当前用户"
-    store_title_hash: bool = False      # 默认连哈希都不存
     enable_clipboard: bool = True       # 只记"类型"，永不读内容
     enable_recent_files: bool = True
     excluded_paths: tuple[str, ...] = _DEFAULT_EXCLUDES
@@ -83,17 +96,24 @@ class Config:
             )
         if not (1 <= self.episode_ttl_days <= HARD_CAPS["episode_ttl_days"]):
             raise ConfigError("episode_ttl_days 超限")
-        if self.poll_interval_s < HARD_CAPS["min_poll_interval_s"]:
-            raise ConfigError(
-                f"poll_interval_s 不得低于 {HARD_CAPS['min_poll_interval_s']}"
-                "（再快就不再是行为采样，而是录屏的替代品）"
-            )
+        # 所有节奏参数都要先过"有限、正数、不低于硬下限"这三关。
+        # 只写 `< min` 会漏掉 NaN（比较结果为 False），所以先做类型/有限性检查。
+        floor = HARD_CAPS["min_poll_interval_s"]
+        for name in ("poll_interval_s", "recent_files_poll_s", "clipboard_poll_s"):
+            value = getattr(self, name)
+            if not _is_finite_number(value) or value < floor:
+                raise ConfigError(
+                    f"{name} 必须是 ≥{floor} 的有限秒数"
+                    "（再快就不再是行为采样，而是录屏的替代品）"
+                )
+        if not _is_finite_number(self.purge_interval_h) or not (
+            0 <= self.purge_interval_h <= 168
+        ):
+            raise ConfigError("purge_interval_h 必须在 0..168 之间（0 = 关闭自动清除）")
         if not (1 <= self.max_events_per_day <= HARD_CAPS["max_events_per_day"]):
             raise ConfigError("max_events_per_day 超限")
         if not (1 <= self.idle_gap_min <= 180):
             raise ConfigError("idle_gap_min 必须在 1..180 之间")
-        if not (0 <= self.purge_interval_h <= 168):
-            raise ConfigError("purge_interval_h 必须在 0..168 之间（0 = 关闭自动清除）")
 
     # -- 派生路径 --
     @property

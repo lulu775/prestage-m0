@@ -25,6 +25,13 @@ class Check:
     critical: bool = False
 
 
+def _is_under(path: str, root: str) -> bool:
+    """True if *path* is *root* itself or a descendant（前缀边界安全）。"""
+    p = os.path.normcase(os.path.abspath(path))
+    r = os.path.normcase(os.path.abspath(root)).rstrip(os.sep)
+    return p == r or p.startswith(r + os.sep)
+
+
 def run(cfg: Config, store: Store | None = None) -> list[Check]:
     checks: list[Check] = []
 
@@ -65,13 +72,6 @@ def run(cfg: Config, store: Store | None = None) -> list[Check]:
                 critical=True,
             )
         )
-        checks.append(
-            Check(
-                "窗口标题不落盘",
-                not cfg.store_title_hash,
-                "仅存哈希" if cfg.store_title_hash else "完全不存",
-            )
-        )
         n = store.event_count()
         checks.append(Check("事件存量", True, f"{n} 条"))
 
@@ -108,9 +108,7 @@ def run(cfg: Config, store: Store | None = None) -> list[Check]:
     # 数据目录
     data_dir = str(cfg.data_dir)
     local = os.environ.get("LOCALAPPDATA", "")
-    under_user = bool(local) and os.path.normcase(data_dir).startswith(
-        os.path.normcase(local)
-    )
+    under_user = _is_under(data_dir, local) if local else False
     checks.append(
         Check(
             "数据目录位置",

@@ -21,6 +21,7 @@
 from __future__ import annotations
 
 import ast
+import logging
 import os
 import socket
 import sqlite3
@@ -33,7 +34,7 @@ from unittest import mock
 import prestage
 from prestage import acl, logsafe, netguard, win32api
 from prestage.collector import Collector
-from prestage.config import Config
+from prestage.config import HARD_CAPS, Config
 from prestage.crypto import NullVault, make_vault
 from prestage.doctor import run as doctor_run
 from prestage.errors import SecurityViolation, Win32Unavailable
@@ -144,7 +145,8 @@ class TestNoPlaintextAtRest(unittest.TestCase):
         self.assertEqual(offenders, [], f"这些模块引用了标题摘要：{offenders}")
 
     def test_default_config_stores_no_title(self):
-        self.assertFalse(Config(data_dir=_tmpdir()).store_title_hash)
+        # 0.3 起不再有"存哈希"的开关：代码里根本没有这条入口
+        self.assertFalse(hasattr(Config(data_dir=_tmpdir()), "store_title_hash"))
 
 
 # ==========================================================================
@@ -374,6 +376,15 @@ class TestAclHardening(unittest.TestCase):
         self.assertFalse(ok)
         self.assertIn("继承", why)
 
+    def test_verify_fails_closed_without_sid(self):
+        d = _tmpdir()
+        acl.harden(str(d))
+        # SID 转换失败时不能"跳过比较"然后放行
+        with mock.patch.object(acl, "current_user_string", return_value=None):
+            ok, why = acl.verify(str(d))
+        self.assertFalse(ok)
+        self.assertIn("SID", why)
+
     def test_hardening_failure_refuses_to_start(self):
         cfg = Config(data_dir=_tmpdir())
         with mock.patch.object(
@@ -488,6 +499,129 @@ class TestRobustness(unittest.TestCase):
 
     def test_not_running_as_admin(self):
         self.assertIsInstance(win32api.is_elevated(), bool)
+
+
+
+
+# --------------------------------------------------------------------------
+# 0.3 回归：UDP / 反查 / exc_info / schema / 采集器韧性
+# --------------------------------------------------------------------------
+class TestNetworkBlockedExtra(unittest.TestCase):
+    def setUp(self):
+        netguard.reset_attempts()
+        netguard.install()
+
+    def tearDown(self):
+        netguard.uninstall()
+
+    def test_udp_sendto_is_blocked(self):
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            with self.assertRaises(netguard.NetworkBlocked):
+                sock.sendto(b"x", ("1.1.1.1", 53))
+        finally:
+            sock.close()
+        self.assertIn("socket.sendto", netguard.attempts())
+
+    def test_reverse_dns_is_blocked(self):
+        with self.assertRaises(netguard.NetworkBlocked):
+            socket.gethostbyaddr("1.1.1.1")
+
+
+class TestLogRedactionExtra(unittest.TestCase):
+    def test_exc_info_is_redacted(self):
+        import io
+
+        buf = io.StringIO()
+        logsafe.setup(verbose=True, sink=buf)
+        try:
+            raise RuntimeError(f"C:/secret/{CANARY}.docx")
+        except RuntimeError:
+            logsafe.get("test").error("采集失败", exc_info=True)
+        out = buf.getvalue()
+        self.assertNotIn(CANARY, out)
+        self.assertIn("<path>", out)
+
+    def test_stack_info_is_redacted(self):
+        rec = logging.LogRecord(
+            "prestage.test", logging.INFO, "x.py", 1, "msg", (), None
+        )
+        rec.stack_info = f'  File "C:/secret/{CANARY}.py", line 1'
+        logsafe.RedactingFilter().filter(rec)
+        self.assertNotIn(CANARY, rec.stack_info)
+
+    def test_forward_slash_path_is_redacted(self):
+        s = logsafe.redact(f"打开 C:/Users/bob/{CANARY}.docx 失败")
+        self.assertNotIn(CANARY, s)
+        self.assertIn("<path>", s)
+
+
+class TestSchemaGuard(unittest.TestCase):
+    def test_future_schema_is_refused(self):
+        cfg = Config(data_dir=_tmpdir())
+        with Store(cfg, make_vault(True)) as s:
+            s._db.execute("UPDATE meta SET value='99' WHERE key='schema_version'")
+            s._db.commit()
+        with self.assertRaises(SecurityViolation):
+            Store(cfg, make_vault(True)).open()
+
+    def test_doctor_reports_store_open_failure(self):
+        import contextlib
+        import io
+        from types import SimpleNamespace
+
+        from prestage import cli
+
+        cfg = Config(data_dir=_tmpdir())
+        with Store(cfg, make_vault(True)) as s:
+            s._db.execute("UPDATE meta SET value='99' WHERE key='schema_version'")
+            s._db.commit()
+        args = SimpleNamespace(
+            data_dir=str(cfg.data_dir), insecure=False, no_acl=False, verbose=False
+        )
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = cli.cmd_doctor(args)
+        # 库打不开时不能因为"跳过了库内检查"就报全部正常
+        self.assertEqual(rc, 2)
+        self.assertIn("存储可打开", buf.getvalue())
+
+
+class TestCollectorResilience(unittest.TestCase):
+    def test_storage_error_does_not_kill_collector(self):
+        class One(Sensor):
+            name = "one"
+
+            def poll(self, now_ms):
+                return [RawEvent(now_ms, "foreground", {"app": "C:/x/a.exe"})]
+
+        with _store() as store:
+            col = Collector(store.cfg, store, sensors=[One()])
+            with mock.patch.object(store, "add_events",
+                                   side_effect=RuntimeError("disk full")):
+                stats = col.run(duration_s=0.25)
+            self.assertGreaterEqual(stats.errors, 1)
+            self.assertGreater(stats.ticks, 0)
+
+    def test_collector_restarts_after_stop(self):
+        with _store() as store:
+            col = Collector(store.cfg, store, sensors=[])
+            col.stop()
+            stats = col.run(duration_s=0.2)
+            self.assertGreaterEqual(stats.ticks, 1)
+
+    def test_single_tick_batch_is_bounded(self):
+        class Flood(Sensor):
+            name = "flood"
+
+            def poll(self, now_ms):
+                return [RawEvent(now_ms, "x", {"i": i}) for i in range(5_000)]
+
+        with _store() as store:
+            col = Collector(store.cfg, store, sensors=[Flood()])
+            batch = col._tick(1)
+            self.assertEqual(len(batch), HARD_CAPS["max_queue"])
+            self.assertEqual(col.stats.dropped, 5_000 - HARD_CAPS["max_queue"])
 
 
 if __name__ == "__main__":

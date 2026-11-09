@@ -1,8 +1,16 @@
 ﻿# 预置层测试入口。任何一条失败都返回非 0。
 $ErrorActionPreference = "Stop"
 
-$py = "C:\Users\Lenovo\.dsh\dsh-runtimes\dsh-primary-runtime\dependencies\python\python.exe"
-if (-not (Test-Path $py)) { $py = "python" }
+# 优先级：环境变量 > PATH 里的 python。
+# 不把某一台机器的解释器路径焊死在仓库里。
+$py = $env:PRESTAGE_PYTHON
+if (-not $py) {
+    $cmd = Get-Command python -ErrorAction SilentlyContinue
+    if ($cmd) { $py = $cmd.Source }
+}
+if (-not $py) {
+    throw "找不到 Python。请设置 PRESTAGE_PYTHON，或把 python 加进 PATH。"
+}
 
 $root = Split-Path -Parent $MyInvocation.MyCommand.Path
 $env:PYTHONPATH = $root

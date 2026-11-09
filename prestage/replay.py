@@ -96,7 +96,9 @@ def evaluate(
             continue
         evaluated += 1
         preds = predict(hist[:i], cur["fingerprint"], cur["started_at"], k=pool_k)
-        pools.append(min(pool_k, i))
+        # 打分池是"实际参与评分的 episode 数"，不是历史总条数 i：
+        # 低于阈值、没有工作集的样本根本不会进池子。
+        pools.append(preds[0].pool if preds else 0)
 
         for k in ks:
             top = {c.resource_id for c in preds[:k]}

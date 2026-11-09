@@ -17,7 +17,7 @@ import threading
 import time
 from dataclasses import dataclass, field
 
-from .config import Config
+from .config import HARD_CAPS, Config
 from .logsafe import get as _get_logger
 from .sensors import Sensor, build_sensors
 from .store import RawEvent, Store
@@ -84,17 +84,40 @@ class Collector:
                 self.stats.errors += 1
                 log.debug("探针 %s 出错：%s", sensor.name, type(exc).__name__)
                 continue
-            if events:
-                batch.extend(events)
-                self.stats.per_sensor[sensor.name] = (
-                    self.stats.per_sensor.get(sensor.name, 0) + len(events)
-                )
+            if not events:
+                continue
+            # 单拍事件量必须有硬上限：某个探针一旦失控（比如一次性扫出几万条
+            # 历史记录），不能让它把内存和写库时间一起拖垮。
+            room = HARD_CAPS["max_queue"] - len(batch)
+            if room <= 0:
+                self.stats.dropped += len(events)
+                log.warning("单拍事件超过上限 %d，丢弃 %d 条",
+                            HARD_CAPS["max_queue"], len(events))
+                continue
+            if len(events) > room:
+                self.stats.dropped += len(events) - room
+                log.warning("单拍事件被截断：保留 %d，丢弃 %d",
+                            room, len(events) - room)
+                events = events[:room]
+            batch.extend(events)
+            self.stats.per_sensor[sensor.name] = (
+                self.stats.per_sensor.get(sensor.name, 0) + len(events)
+            )
         return batch
 
     def _flush(self, batch: list[RawEvent]) -> None:
         if not batch:
             return
-        inserted, dropped = self.store.add_events(batch)
+        try:
+            inserted, dropped = self.store.add_events(batch)
+        except Exception as exc:
+            # 存储层出错（磁盘满 / 库被占用 / schema 不对）不能把整条采集链路
+            # 带走：丢掉这一批、记数、继续跑，用户在 collected_stopped 账本里
+            # 能看到 errors，下次 doctor 也能看到。
+            self.stats.errors += 1
+            log.warning("写入失败，丢弃本批 %d 条：%s",
+                        len(batch), type(exc).__name__)
+            return
         self.stats.events += inserted
         self.stats.dropped += dropped
 
@@ -115,6 +138,9 @@ class Collector:
     # ------------------------------------------------------------------
     def run(self, duration_s: float | None = None) -> Stats:
         """阻塞运行。duration_s 到了、或者 stop() 被调用就返回。"""
+        # 允许同一个 Collector 在 stop() 之后再次 run()：Event 是粘滞的，
+        # 不清掉的话第二次 run 会立刻退出，看起来像"什么都没发生"。
+        self._stop.clear()
         self.stats = Stats(started_at=int(time.time() * 1000))
         self._due.clear()
         self._last_purge = self.stats.started_at
@@ -156,11 +182,15 @@ class Collector:
                     sensor.close()
                 except Exception:
                     pass
-            self.store.ledger(
-                "collector_stopped",
-                f"ticks={self.stats.ticks} events={self.stats.events} "
-                f"dropped={self.stats.dropped} errors={self.stats.errors}",
-            )
+            try:
+                self.store.ledger(
+                    "collector_stopped",
+                    f"ticks={self.stats.ticks} events={self.stats.events} "
+                    f"dropped={self.stats.dropped} errors={self.stats.errors}",
+                )
+            except Exception as exc:
+                # 收尾账本失败不能盖掉真正的异常（磁盘满时 _flush 已经报过警）
+                log.warning("收尾账本写入失败：%s", type(exc).__name__)
         return self.stats
 
     def _sleep_until(self, target_ms: int) -> None:

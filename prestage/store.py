@@ -123,8 +123,13 @@ class Store:
     # 生命周期
     # ------------------------------------------------------------------
     def open(self) -> "Store":
+        if self._db is not None:
+            self.close()
         Path(self.cfg.data_dir).mkdir(parents=True, exist_ok=True)
         self._acl_state = "off"
+        # 计数缓存必须跟着连接生命周期走。换了库文件却留着旧计数，
+        # 会让"每日上限"在错误的基数上继续累加（wipe 之后的典型症状是当天再也写不进去）。
+        self._day_counts.clear()
         if self.cfg.harden_acl:
             self._harden_acl()
         db = sqlite3.connect(str(self.cfg.db_path), timeout=5.0)
@@ -136,17 +141,38 @@ class Store:
         db.execute("PRAGMA foreign_keys=ON")
         db.executescript(_SCHEMA)
         self._db = db
-        self._bootstrap_meta()
-        if self.cfg.harden_acl:
-            # 库文件是从目录继承来的：protected 位是 False，但有效权限已经只有本人
-            ok, why = acl.verify(str(self.cfg.db_path), require_protected=False)
-            self._acl_state = "ok" if ok else f"fail:{why}"
-            db.execute(
-                "INSERT OR REPLACE INTO meta(key,value) VALUES(?,?)",
-                ("acl", self._acl_state),
-            )
-            db.commit()
+        try:
+            self._bootstrap_meta()
+            if self.cfg.harden_acl:
+                self._harden_db_file(db)
+        except Exception:
+            # 打不开就彻底放手：别把半初始化的连接留给调用方（Windows 上也才能删文件）
+            db.close()
+            self._db = None
+            raise
         return self
+
+    def _harden_db_file(self, db: sqlite3.Connection) -> None:
+        """把库文件本身也收成"仅当前用户"。
+
+        目录 DACL 只对之后新建的文件生效；旧版本或别人建的 db 可能带着
+        继承来的宽权限。这里先尝试显式加固，再用 verify 判断*有效*权限：
+        加固失败但继承已经够紧时不误杀，真的漏了才拒绝启动。
+        """
+        path = str(self.cfg.db_path)
+        try:
+            acl.harden(path)
+        except (SecurityViolation, Win32Unavailable):
+            pass
+        ok, why = acl.verify(path, require_protected=False)
+        self._acl_state = "ok" if ok else f"fail:{why}"
+        db.execute(
+            "INSERT OR REPLACE INTO meta(key,value) VALUES(?,?)",
+            ("acl", self._acl_state),
+        )
+        db.commit()
+        if not ok:
+            raise SecurityViolation(f"库文件 ACL 校验失败：{why}")
 
     def _harden_acl(self) -> None:
         """把关目录的 DACL 收紧。失败就拒绝启动，不静默放行。"""
@@ -164,6 +190,20 @@ class Store:
 
     def _bootstrap_meta(self) -> None:
         db = self._require()
+        row = db.execute(
+            "SELECT value FROM meta WHERE key='schema_version'"
+        ).fetchone()
+        if row is not None:
+            try:
+                found = int(row["value"])
+            except (TypeError, ValueError):
+                found = -1
+            if found != SCHEMA_VERSION:
+                raise SecurityViolation(
+                    f"库里的 schema 版本是 {row['value']!r}，本程序只认 "
+                    f"{SCHEMA_VERSION}。请先备份数据目录，"
+                    "然后删除 prestage.db（及其 -wal/-shm）再重来。"
+                )
         db.execute(
             "INSERT OR IGNORE INTO meta(key,value) VALUES(?,?)",
             ("schema_version", str(SCHEMA_VERSION)),
@@ -192,12 +232,30 @@ class Store:
         )
         db.commit()
 
+    def checkpoint(self) -> None:
+        """把 WAL 并回主库并截断。
+
+        长跑统计库体积时必须先做这一步：WAL 在运行期可能比主库还大，
+        但 close() 时会截断，直接量 db+wal 会把"稳态磁盘占用"报高一大截。
+        """
+        db = self._db
+        if db is None:
+            return
+        try:
+            db.commit()
+            db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        except sqlite3.Error:
+            pass
+
     def close(self) -> None:
         if self._db is not None:
             try:
-                self._db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                # upsert_resource 是"调用方负责提交"的轻量写入；关库前兜一次，
+                # 避免分析结果在 close() 时被静默回滚。
+                self._db.commit()
             except sqlite3.Error:
                 pass
+            self.checkpoint()
             self._db.close()
             self._db = None
 
@@ -247,18 +305,22 @@ class Store:
         max_bytes = HARD_CAPS["max_payload_bytes"]
 
         rows = []
+        planned: dict[str, int] = {}
         for ev in events:
+            day = _day_of(ev.ts)
+            # 上限的真相在库里，内存字典只是缓存：进程重启 / purge / wipe 之后
+            # 它都可能为空，直接拿它当基数会把"当日上限"悄悄退化成"每进程上限"。
+            used = self.day_count(day) + planned.get(day, 0)
+            if used + 1 > cap:
+                dropped += 1
+                continue
+            # 先判上限再加密：被限流的事件没必要走一遍 DPAPI
             blob = self.vault.protect(ev.to_json().encode("utf-8"))
             if len(blob) > max_bytes:
                 dropped += 1
                 continue
-            day = _day_of(ev.ts)
-            used = self._day_counts.get(day, 0)
-            if used + 1 > cap:
-                dropped += 1
-                continue
             rows.append((ev.ts, ev.kind, day, blob))
-            self._day_counts[day] = used + 1
+            planned[day] = planned.get(day, 0) + 1
 
         if rows:
             with db:
@@ -266,6 +328,10 @@ class Store:
                     "INSERT INTO event(ts,kind,day,payload) VALUES(?,?,?,?)", rows
                 )
             inserted = len(rows)
+            # 只有真的提交成功才更新缓存；失败时缓存保持原样，
+            # 下一次写入仍然从库里的真实计数出发。
+            for day, n in planned.items():
+                self._day_counts[day] = self._day_counts.get(day, 0) + n
         if dropped:
             self.ledger(
                 "throttled",

@@ -44,7 +44,6 @@ def _make_cfg(args) -> Config:
         Config().data_dir,
         encrypt=not args.insecure,
         harden_acl=not getattr(args, "no_acl", False),
-        store_title_hash=getattr(args, "title_hash", False),
         verbose=getattr(args, "verbose", False),
     )
     return cfg
@@ -62,16 +61,31 @@ def _open(args) -> tuple[Config, Store]:
 
 # --------------------------------------------------------------------------
 def cmd_doctor(args) -> int:
-    cfg, store = _open(args)
+    cfg = _make_cfg(args)
+    store = None
+    open_error = None
     try:
+        # 自检本身必须在"库打不开"时也能跑：DPAPI 不可用 / schema 不兼容时，
+        # 先 _open 再检查会让 doctor 在报出原因之前就异常退出。
+        try:
+            store = Store(cfg, make_vault(cfg.encrypt)).open()
+        except Exception as exc:
+            open_error = f"{type(exc).__name__}: {logsafe.redact(str(exc))}"
         checks = doctor.run(cfg, store)
+        if open_error:
+            # 库打不开本身就必须是一条 critical 结论；否则 doctor 会在
+            # "跳过所有库内检查"之后报"全部正常"，这是最危险的假阴性。
+            checks.insert(0, doctor.Check(
+                "存储可打开", False, open_error, critical=True
+            ))
         print(doctor.format_checks(checks))
         if not doctor.all_ok(checks):
             print("存在必须修的问题。")
             return 2
         return 0
     finally:
-        store.close()
+        if store is not None:
+            store.close()
 
 
 def cmd_run(args) -> int:
@@ -196,6 +210,8 @@ def cmd_wipe(args) -> int:
 def cmd_export(args) -> int:
     cfg, store = _open(args)
     try:
+        print("⚠️  导出内容含解密后的资源标签（明文），不要放进共享目录或云同步盘。",
+              file=sys.stderr)
         out = {
             "exported_at": int(time.time() * 1000),
             "episodes": len(store.episodes()),
@@ -228,8 +244,6 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--insecure", action="store_true", help="关闭加密（仅调试）")
     p.add_argument("--no-acl", action="store_true",
                    help="不做目录权限收紧（只在非 NTFS 卷上才该用）")
-    p.add_argument("--title-hash", action="store_true",
-                   help="存窗口标题的加盐哈希（默认完全不存）")
     p.add_argument("--verbose", action="store_true")
     p.add_argument("--version", action="version",
                    version=f"prestage {__version__}")
@@ -284,9 +298,10 @@ def main(argv: list[str] | None = None) -> int:
         print("\n已中断。", file=sys.stderr)
         return 130
     except Exception as exc:
-        # 异常消息里可能带路径，出去之前必须脱敏
+        # 异常消息里可能带路径，出去之前必须脱敏；用 str 而不是 repr，
+        # 免得输出变成 SecurityViolation("...") 这种套娃。
         print(
-            f"错误：{type(exc).__name__}: {logsafe.redact(exc)}",
+            f"错误：{type(exc).__name__}: {logsafe.redact(str(exc))}",
             file=sys.stderr,
         )
         return 1

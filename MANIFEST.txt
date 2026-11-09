@@ -1,0 +1,57 @@
+预置层（Pre-Stage Layer） v0.3 —— 构建清单
+========================================================
+构建时间   2026-11-09 20:21:55
+版本       prestage 0.3.0
+运行环境   Python 3.12.14 / Windows-10-10.0.19045-SP0
+文件数     34
+总行数     6595
+
+测试
+--------------------------------------------------------
+python -m unittest discover -s tests -t .
+106 passed  (35 核心 / 53 安全 / 10 lnk / 4 端到端 / 4 长跑)
+
+git 历史（v0.3 之前）
+--------------------------------------------------------
+4d8bb85 2026-11-09 修掉 M0 交付时列出的五个短板
+e4af820 2026-11-09 M0: 采集层 + 离线回放 + 29 条安全边界测试
+本包由 v0.2 工作副本做第三轮自审后重建，不含 .git 元数据。
+
+文件清单（sha256 前 16 位）
+--------------------------------------------------------
+0ea4df1568ac5ed0       121     14行  .gitignore
+65efec8b565446b3      8021    143行  CHANGELOG.md
+d8c9aa01432bdb1f       336      9行  prestage/__init__.py
+935a1c1166b0c1ea        48      3行  prestage/__main__.py
+e7a846a5f387ceee     12447    315行  prestage/acl.py
+ed6e7d82a19c34b1     10486    311行  prestage/cli.py
+5b9045fbf2e1c155      8572    208行  prestage/collector.py
+a89110312ace2453      4814    130行  prestage/config.py
+7d63d302ff8733dd      5006    146行  prestage/crypto.py
+9107276c46089a42      4842    142行  prestage/doctor.py
+17024b77d63220c4      5788    183行  prestage/episode.py
+997339be98a0ffd0       367     15行  prestage/errors.py
+025e7435d36de266      4802    149行  prestage/lnk.py
+fd714b6234c90c6c      3450     87行  prestage/logsafe.py
+0ee98a8792ce42d3      2701     89行  prestage/netguard.py
+fb64084e6ef54a12      2237     64行  prestage/openloops.py
+93d279ff1cff8fc2      3621    120行  prestage/predict.py
+048a254333fe4eb3      6472    170行  prestage/replay.py
+3776b3566670d9b9      4952    149行  prestage/sanitize.py
+5d5a27c8a817e27e     12661    354行  prestage/sensors.py
+29ea9beb64be2bc0      6911    189行  prestage/soak.py
+9ba28684a83e2914     22330    590行  prestage/store.py
+163b9f07e4dbf236     14725    424行  prestage/win32api.py
+15b540d6eb1acd74     10509    192行  README.md
+4b6f64c6969bd8a6      1106     36行  run_tests.ps1
+e3b0c44298fc1c14         0      0行  tests/__init__.py
+a4435a9dd46607b1     17492    421行  tests/test_core.py
+39aa5d94abfa7448      4778    145行  tests/test_lnk.py
+8355149d4f7cce76      3354     83行  tests/test_pipeline.py
+f67d5eb37da2e5f6     25009    628行  tests/test_security.py
+982bba0ac85c5d0f      2224     58行  tests/test_soak.py
+eaf8bce2448167e8      5068    153行  tools/make_synthetic.py
+5624067ca293983a      1505     58行  tools/smoke_netguard.py
+9f9f7855c9c6b5c8     37728    817行  设计文档-v0.1.md
+
+注意：不含 .git、__pycache__、数据库与 WAL 文件。

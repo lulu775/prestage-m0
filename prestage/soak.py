@@ -115,11 +115,13 @@ def run(
     report.ws_start = report.ws_peak = m0["working_set"]
     report.threads_start = report.threads_peak = threading.active_count()
 
+    report.purges = 0
     for i in range(ticks):
         now = base_ms + i * 1000
         col.step(now)
         if purge_every and i and i % purge_every == 0:
             store.purge(now_ms=now)
+            report.purges += 1
 
         if i % 250 == 0:
             m = win32api.process_metrics()
@@ -132,14 +134,18 @@ def run(
     m1 = win32api.process_metrics()
     report.ticks = col.stats.ticks
     report.events = col.stats.events
-    report.purges = col.stats.purges
+    # soak 自己按 purge_every 调 store.purge，不经过 Collector.maybe_purge，
+    # 所以 purges 必须在这里自己数；col.stats.purges 在这个路径上恒为 0。
     report.seconds = time.monotonic() - t0
     report.handles_end = m1["handles"]
     report.ws_end = m1["working_set"]
     report.threads_end = threading.active_count()
 
+    # 先 checkpoint 再量：WAL 在运行期可能比主库还大，但它在 close() 时会被
+    # 截断；把 WAL 算进"稳态库体积"会让长跑结论虚高。
+    store.checkpoint()
     db = Path(store.cfg.db_path)
-    for suffix in ("", "-wal"):
+    for suffix in ("",):
         p = Path(str(db) + suffix)
         if p.exists():
             report.db_bytes += p.stat().st_size

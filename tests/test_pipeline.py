@@ -49,6 +49,9 @@ class TestPipeline(unittest.TestCase):
             self.assertGreater(res.recall[10], 0.30)
             self.assertGreaterEqual(res.recall[10], res.recall[1])
             self.assertGreaterEqual(res.recall[5], res.recall[1])
+            # 打分池是实际参与评分的样本数，不是历史总条数
+            self.assertGreater(res.pool_size_mean, 0)
+            self.assertLessEqual(res.pool_size_mean, 20)
             self.assertIn("检查点", replay.format_report(res))
 
     def test_replay_is_deterministic(self):

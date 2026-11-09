@@ -304,6 +304,12 @@ def verify(path: str, require_protected: bool = True) -> tuple[bool, str]:
         return False, f"DACL 里有 {info['ace_count']} 个 ACE，期望 1 个"
 
     me = current_user_string()
-    if me and info["sids"] and info["sids"][0] != me:
+    if not me or me == "?":
+        # 拿不到当前用户 SID 就无法证明"只有我能读"——这里必须 fail closed，
+        # 否则 describe() 的 SID 转换失败会变成一次静默放行。
+        return False, "拿不到当前用户 SID，无法校验 DACL"
+    if len(info["sids"]) != 1 or info["sids"][0] in ("", "?"):
+        return False, "读不出 DACL 里唯一的 SID"
+    if info["sids"][0] != me:
         return False, f"DACL 属主不是当前用户（{info['sids'][0]}）"
     return True, "仅当前用户，继承已切断" if require_protected else "仅当前用户"
