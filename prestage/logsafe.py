@@ -24,6 +24,18 @@ _HEX_RE = re.compile(r"\b[0-9a-fA-F]{32,}\b")
 
 _PLACEHOLDERS = {"path": "<path>", "url": "<url>", "hex": "<hash>"}
 
+# 宿主程序可能只是 import 这个包，从没调过 setup()。没有 handler 的 logger
+# 会把 WARNING 交给 logging.lastResort，直接打到 stderr——也就是"一 import
+# 就开始往用户终端吐日志"。NullHandler 让默认行为是安静的；要看日志必须
+# 显式调用 setup()。
+def _ensure_default_handler() -> None:
+    base = logging.getLogger("prestage")
+    if not base.handlers:
+        base.addHandler(logging.NullHandler())
+
+
+_ensure_default_handler()
+
 
 def redact(text: object) -> str:
     """把可能含身份信息的东西替换掉。非字符串先转成字符串。"""
@@ -84,4 +96,5 @@ def setup(verbose: bool = False, sink=None) -> logging.Logger:
 
 
 def get(name: str) -> logging.Logger:
+    _ensure_default_handler()
     return logging.getLogger(f"prestage.{name}")

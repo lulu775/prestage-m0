@@ -119,6 +119,9 @@ def run(
     for i in range(ticks):
         now = base_ms + i * 1000
         col.step(now)
+        if col.halted:
+            report.failures.append(f"存储连续失败，采集在第 {i + 1} tick 停止")
+            break
         if purge_every and i and i % purge_every == 0:
             store.purge(now_ms=now)
             report.purges += 1

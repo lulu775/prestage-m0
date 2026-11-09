@@ -9,7 +9,7 @@
   3. 窗口标题在代码层面就无法被存下来
   4. 剪贴板只读格式，从不读数据（静态 AST 扫描）
   5. 没有屏幕捕获 API（静态 AST 扫描）
-  6. 出网被硬阻断，且整轮采集零尝试
+  6. 出网入口被拦截（护栏：防依赖库手滑，不防刻意绕过）
   7. TTL 到期后数据真的消失（含 secure_delete / VACUUM）
   8. 体量上限、载荷上限
   9. 拿不到 DPAPI 时 fail closed，绝不静默降级
@@ -32,7 +32,7 @@ from pathlib import Path
 from unittest import mock
 
 import prestage
-from prestage import acl, logsafe, netguard, win32api
+from prestage import acl, logsafe, netguard, recovery, win32api
 from prestage.collector import Collector
 from prestage.config import HARD_CAPS, Config
 from prestage.crypto import NullVault, make_vault
@@ -555,6 +555,25 @@ class TestLogRedactionExtra(unittest.TestCase):
         self.assertNotIn(CANARY, s)
         self.assertIn("<path>", s)
 
+    def test_default_logger_has_null_handler(self):
+        import contextlib
+        import io
+
+        base = logging.getLogger("prestage")
+        saved = list(base.handlers)
+        try:
+            base.handlers.clear()
+            logsafe.get("silent_probe")
+            self.assertTrue(
+                any(isinstance(h, logging.NullHandler) for h in base.handlers)
+            )
+            buf = io.StringIO()
+            with contextlib.redirect_stderr(buf):
+                logsafe.get("silent_probe").warning("不应出现")
+            self.assertEqual(buf.getvalue(), "")
+        finally:
+            base.handlers[:] = saved
+
 
 class TestSchemaGuard(unittest.TestCase):
     def test_future_schema_is_refused(self):
@@ -622,6 +641,114 @@ class TestCollectorResilience(unittest.TestCase):
             batch = col._tick(1)
             self.assertEqual(len(batch), HARD_CAPS["max_queue"])
             self.assertEqual(col.stats.dropped, 5_000 - HARD_CAPS["max_queue"])
+
+
+class TestStorageFailurePolicy(unittest.TestCase):
+    """存储写不进去时：退避、计数、停机、%TEMP% 标记、doctor 可见。"""
+
+    class BoomStore:
+        def __init__(self):
+            self.calls = 0
+
+        def add_events(self, batch):
+            self.calls += 1
+            raise OSError("disk full")
+
+        def ledger(self, *args, **kwargs):
+            pass
+
+    class One(Sensor):
+        name = "one"
+
+        def poll(self, now_ms):
+            return [RawEvent(now_ms, "foreground", {"app": "C:/x/a.exe"})]
+
+    def test_store_failure_backs_off_then_halts(self):
+        cfg = Config(data_dir=_tmpdir(), poll_interval_s=0.25)
+        boom = self.BoomStore()
+        col = Collector(cfg, boom, sensors=[self.One()])
+        recovery.clear_mark(cfg)
+        t = 1_000_000
+        try:
+            col.step(t)
+            self.assertEqual(boom.calls, 1)
+            self.assertEqual(col.stats.store_errors, 1)
+
+            # 1s 退避窗口内不再碰存储，事件直接计入丢弃
+            col.step(t + 300)
+            self.assertEqual(boom.calls, 1)
+            self.assertGreaterEqual(col.stats.dropped, 2)
+
+            # 1s → 2s → 4s → 8s，第五次失败后停机
+            col.step(t + 1_000)
+            col.step(t + 3_000)
+            col.step(t + 7_000)
+            col.step(t + 15_000)
+            self.assertEqual(boom.calls, 5)
+            self.assertTrue(col.halted)
+            self.assertTrue(col.stats.halted)
+            self.assertEqual(col.stats.store_errors, 5)
+
+            # 停机后不再重试
+            col.step(t + 30_000)
+            self.assertEqual(boom.calls, 5)
+
+            mark = recovery.read_mark(cfg)
+            self.assertIsNotNone(mark)
+            self.assertEqual(mark["failures"], 5)
+            self.assertEqual(mark["error"], "OSError")
+            self.assertEqual(mark["ts_ms"], t + 15_000)
+
+            # 同一对象再 run 也不能假装恢复
+            stats = col.run(duration_s=0.2)
+            self.assertTrue(stats.halted)
+            self.assertEqual(stats.ticks, 0)
+        finally:
+            recovery.clear_mark(cfg)
+
+    def test_clean_run_clears_stale_failure_mark(self):
+        with _store() as store:
+            recovery.write_mark(
+                store.cfg, failures=3, error_type="OSError",
+                ts_ms=int(time.time() * 1000),
+            )
+            col = Collector(store.cfg, store, sensors=[])
+            stats = col.run(duration_s=0.2)
+            self.assertFalse(stats.halted)
+            self.assertGreaterEqual(stats.ticks, 1)
+            self.assertIsNone(recovery.read_mark(store.cfg))
+
+    def test_doctor_reports_previous_storage_failure(self):
+        cfg = Config(data_dir=_tmpdir())
+        store = Store(cfg, make_vault(True)).open()
+        try:
+            recovery.write_mark(
+                cfg, failures=7, error_type="OSError",
+                ts_ms=int(time.time() * 1000),
+            )
+            checks = doctor_run(cfg, store)
+            c = next(c for c in checks if c.name == "上次运行存储失败")
+            self.assertFalse(c.ok)
+            self.assertTrue(c.critical)
+            self.assertIn("7", c.detail)
+        finally:
+            store.close()
+            recovery.clear_mark(cfg)
+
+    def test_cmd_run_returns_nonzero_when_halted(self):
+        from types import SimpleNamespace
+
+        from prestage import cli
+        from prestage.collector import Stats
+
+        args = SimpleNamespace(
+            data_dir=str(_tmpdir()), insecure=False, no_acl=False,
+            verbose=False, minutes=0,
+        )
+        halted = Stats(halted=True, halt_reason="连续 5 次写入失败（OSError）")
+        with mock.patch.object(Collector, "run", return_value=halted):
+            rc = cli.cmd_run(args)
+        self.assertEqual(rc, 5)
 
 
 if __name__ == "__main__":

@@ -8,9 +8,10 @@ from __future__ import annotations
 
 import os
 import platform
+import time
 from dataclasses import dataclass
 
-from . import acl, netguard, win32api
+from . import acl, netguard, recovery, win32api
 from .config import HARD_CAPS, Config
 from .crypto import make_vault, selftest
 from .errors import Win32Unavailable
@@ -74,6 +75,31 @@ def run(cfg: Config, store: Store | None = None) -> list[Check]:
         )
         n = store.event_count()
         checks.append(Check("事件存量", True, f"{n} 条"))
+
+    # 上一次运行是否因为存储写不进去而停机。这条检查必须在库打不开时也能报：
+    # 标记在 %TEMP%，不依赖 store。
+    mark = recovery.read_mark(cfg)
+    if mark is not None:
+        if mark.get("corrupt"):
+            checks.append(Check(
+                "上次运行存储失败", False,
+                "停机标记无法解析（文件可能损坏）", critical=True,
+            ))
+        else:
+            try:
+                when = time.strftime(
+                    "%Y-%m-%d %H:%M",
+                    time.localtime(int(mark.get("ts_ms", 0)) / 1000),
+                )
+            except (TypeError, ValueError, OSError):
+                when = "未知时间"
+            checks.append(Check(
+                "上次运行存储失败", False,
+                f"连续 {mark.get('failures', '?')} 次写入失败（{when}，"
+                f"{mark.get('error', '?')}）；采集已停机。"
+                f"标记：{recovery.mark_path(cfg)}",
+                critical=True,
+            ))
 
     # 文件系统权限
     if cfg.harden_acl:

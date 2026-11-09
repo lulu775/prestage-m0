@@ -22,7 +22,7 @@ import sys
 import time
 from pathlib import Path
 
-from . import doctor, episode, logsafe, netguard, openloops, replay, soak
+from . import doctor, episode, logsafe, netguard, openloops, recovery, replay, soak
 from . import __version__
 from .collector import Collector
 from .config import Config
@@ -99,11 +99,19 @@ def cmd_run(args) -> int:
         stats = col.run(duration_s=minutes * 60 if minutes else None)
         print(
             f"采集结束：ticks={stats.ticks} events={stats.events} "
-            f"dropped={stats.dropped} errors={stats.errors}"
+            f"dropped={stats.dropped} errors={stats.errors} "
+            f"store_errors={stats.store_errors}"
         )
         if stats.per_sensor:
             for name, n in sorted(stats.per_sensor.items()):
                 print(f"  {name:<14} {n}")
+        if stats.halted:
+            # 非零退出：脚本/计划任务能立刻发现"跑完了但一条没写进去"。
+            print(f"❌ 采集已停止：{stats.halt_reason}", file=sys.stderr)
+            print(f"   停机标记：{recovery.mark_path(cfg)}", file=sys.stderr)
+            print("   处理磁盘/权限问题后重新启动；旧标记会在下次干净运行时清除。",
+                  file=sys.stderr)
+            return 5
         return 0
     finally:
         store.close()

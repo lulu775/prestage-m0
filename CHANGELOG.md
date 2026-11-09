@@ -1,6 +1,38 @@
 # 变更记录
 
-# 变更记录
+## v0.3.1 — 2026-11-09
+
+第三轮不做"再找十个洞"，只做三件事：让存储失败可见、让威胁模型可审计、让宿主不被日志污染。
+测试 106 → 111，全绿。
+
+### 修复
+
+- **存储失败不再静默** — `_flush` 过去每个 tick 都重试并刷一条 warning；磁盘满时
+  24h 约 8.5 万条警告、0 条数据。现在按 `1s → 2s → 4s → 8s → 16s` 退避
+  （上限 60s），窗口内的事件计 `dropped` 但不碰存储；连续 5 次失败后停机。
+  停机时在 `%TEMP%` 写 `prestage-storage-failure-<data_dir_hash>.json`
+  （不写路径明文），`run` 返回退出码 5，`doctor` 报"上次运行 N 次写入失败"。
+  干净结束的一次采集会清除旧标记。新增 `prestage/recovery.py`。
+- **NullHandler** — 宿主只 `import prestage`、从不调 `logsafe.setup()` 时，
+  WARNING 会经 `logging.lastResort` 直接打到 stderr。包级 logger 现在默认挂
+  `NullHandler`；要看日志必须显式 `setup()`。
+- **README 的加密措辞** — DPAPI 绑定当前用户：跨用户/跨机器是密文，同用户进程
+  可以解密。原文"即使拿到 db 文件也看不到文件名"过强，已改成准确表述，并把
+  "同用户恶意代码"写进非目标。
+
+### 文档
+
+- 新增 `promises.md`：逐条列 不变量 / 护栏 / 非目标 / 可靠性，每条能指到测试。
+- README 安全表重写为三类边界；netguard 从"硬阻断"降为"护栏"，明确
+  ctypes 直调 `ws2_32` 可绕过；可靠性项移出安全表。
+- 审计终止条件改为"表里没有未分类的行"，不再以"没找到洞"为终点。
+
+### 明确没做（按顺序 parked）
+
+- **schema 归档**（②）：仍拒绝启动、提示删库；M1 动 schema 前改为归档
+  `prestage.v<old>.<YYYYMMDD>.db` + 新建空库。
+- **单拍截断优先级**（⑤）、**lock 不进 episode**（⑥）、**replay pool 混 0**（⑦）：
+  只记录在 README 已知局限，不改行为。
 
 ## v0.3 — 2026-11-09
 
