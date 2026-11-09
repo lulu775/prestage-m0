@@ -23,6 +23,7 @@ import time
 from pathlib import Path
 
 from . import doctor, episode, logsafe, netguard, openloops, replay, soak
+from . import __version__
 from .collector import Collector
 from .config import Config
 from .crypto import make_vault
@@ -230,6 +231,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--title-hash", action="store_true",
                    help="存窗口标题的加盐哈希（默认完全不存）")
     p.add_argument("--verbose", action="store_true")
+    p.add_argument("--version", action="version",
+                   version=f"prestage {__version__}")
 
     sub = p.add_subparsers(dest="cmd", required=True)
 
