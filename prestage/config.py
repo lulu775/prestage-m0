@@ -56,6 +56,7 @@ class Config:
     # ---- 留存 ----
     raw_ttl_days: int = 7
     episode_ttl_days: int = 90
+    purge_interval_h: float = 6.0        # 长跑时每隔多久自动清一次过期数据
 
     # ---- 采集节奏 ----
     poll_interval_s: float = 1.0
@@ -65,6 +66,7 @@ class Config:
 
     # ---- 隐私开关 ----
     encrypt: bool = True
+    harden_acl: bool = True             # 数据目录改成"仅当前用户"
     store_title_hash: bool = False      # 默认连哈希都不存
     enable_clipboard: bool = True       # 只记"类型"，永不读内容
     enable_recent_files: bool = True
@@ -90,6 +92,8 @@ class Config:
             raise ConfigError("max_events_per_day 超限")
         if not (1 <= self.idle_gap_min <= 180):
             raise ConfigError("idle_gap_min 必须在 1..180 之间")
+        if not (0 <= self.purge_interval_h <= 168):
+            raise ConfigError("purge_interval_h 必须在 0..168 之间（0 = 关闭自动清除）")
 
     # -- 派生路径 --
     @property

@@ -22,7 +22,7 @@ import sys
 import time
 from pathlib import Path
 
-from . import doctor, episode, netguard, openloops, replay
+from . import doctor, episode, logsafe, netguard, openloops, replay, soak
 from .collector import Collector
 from .config import Config
 from .crypto import make_vault
@@ -42,6 +42,7 @@ def _make_cfg(args) -> Config:
         data_dir=Path(args.data_dir).expanduser() if args.data_dir else
         Config().data_dir,
         encrypt=not args.insecure,
+        harden_acl=not getattr(args, "no_acl", False),
         store_title_hash=getattr(args, "title_hash", False),
         verbose=getattr(args, "verbose", False),
     )
@@ -158,6 +159,16 @@ def cmd_report(args) -> int:
         store.close()
 
 
+def cmd_soak(args) -> int:
+    cfg, store = _open(args)
+    try:
+        report = soak.run(store, ticks=args.ticks, purge_every=args.purge_every)
+        print(soak.format_report(report))
+        return 0 if report.passed else 4
+    finally:
+        store.close()
+
+
 def cmd_purge(args) -> int:
     cfg, store = _open(args)
     try:
@@ -214,6 +225,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--data-dir", default=None, help="数据目录")
     p.add_argument("--insecure", action="store_true", help="关闭加密（仅调试）")
+    p.add_argument("--no-acl", action="store_true",
+                   help="不做目录权限收紧（只在非 NTFS 卷上才该用）")
     p.add_argument("--title-hash", action="store_true",
                    help="存窗口标题的加盐哈希（默认完全不存）")
     p.add_argument("--verbose", action="store_true")
@@ -241,6 +254,11 @@ def build_parser() -> argparse.ArgumentParser:
     sp = sub.add_parser("purge", help="按 TTL 清除")
     sp.set_defaults(func=cmd_purge)
 
+    sp = sub.add_parser("soak", help="长跑验证（句柄/内存/线程）")
+    sp.add_argument("--ticks", type=int, default=20_000)
+    sp.add_argument("--purge-every", type=int, default=2_000)
+    sp.set_defaults(func=cmd_soak)
+
     sp = sub.add_parser("wipe", help="彻底清空")
     sp.set_defaults(func=cmd_wipe)
 
@@ -256,13 +274,18 @@ def main(argv: list[str] | None = None) -> int:
     # 先装守卫，再做任何可能触发网络的事
     netguard.install()
     args = build_parser().parse_args(argv)
+    logsafe.setup(verbose=getattr(args, "verbose", False))
     try:
         return int(args.func(args))
     except KeyboardInterrupt:
         print("\n已中断。", file=sys.stderr)
         return 130
     except Exception as exc:
-        print(f"错误：{type(exc).__name__}: {exc}", file=sys.stderr)
+        # 异常消息里可能带路径，出去之前必须脱敏
+        print(
+            f"错误：{type(exc).__name__}: {logsafe.redact(exc)}",
+            file=sys.stderr,
+        )
         return 1
 
 

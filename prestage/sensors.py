@@ -18,6 +18,7 @@ from typing import Callable
 
 from . import win32api
 from .config import Config
+from .logsafe import get as _get_logger
 from .store import RawEvent
 
 
@@ -67,6 +68,10 @@ class _Guarded:
             self.stuck += 1
             if self.stuck >= self.max_stuck:
                 self.disabled = True
+                _get_logger("sensors").warning(
+                    "剪贴板探测连续 %d 次超时，已停用该探针（不影响其它采集）",
+                    self.stuck,
+                )
             return None
         return box.get("v")
 
@@ -120,22 +125,47 @@ def is_excluded_path(path: str, excludes: tuple[str, ...]) -> bool:
 # 2. 锁屏 / 解锁
 # --------------------------------------------------------------------------
 class SessionSensor(Sensor):
+    """锁屏 / 解锁。
+
+    加迟滞（连续 CONFIRM 次读数一致才翻转）：UAC 弹窗、显示器休眠、
+    远程桌面重连都会让状态闪一下，闪一下就切 episode 会把一次会话劈成两半。
+    """
+
     name = "session"
+    CONFIRM = 2
 
     def __init__(self) -> None:
-        self._locked: bool | None = None
+        self._stable: str | None = None
+        self._candidate: str | None = None
+        self._count = 0
 
     def poll(self, now_ms: int) -> list[RawEvent]:
-        locked = win32api.is_desktop_locked()
-        if self._locked is None:
-            self._locked = locked
-            kind = "lock" if locked else "unlock"
-            return [RawEvent(now_ms, kind, {"trigger": "start"})]
-        if locked != self._locked:
-            self._locked = locked
-            kind = "lock" if locked else "unlock"
-            return [RawEvent(now_ms, kind, {"trigger": "state"})]
-        return []
+        state = win32api.desktop_state()
+        if state == "unknown":
+            return []                      # 拿不准就保持原状态
+
+        if self._stable is None:
+            self._stable = state
+            return [RawEvent(now_ms, self._kind(state), {"trigger": "start"})]
+
+        if state == self._stable:
+            self._candidate, self._count = None, 0
+            return []
+
+        if state == self._candidate:
+            self._count += 1
+        else:
+            self._candidate, self._count = state, 1
+
+        if self._count < self.CONFIRM:
+            return []
+
+        self._stable, self._candidate, self._count = state, None, 0
+        return [RawEvent(now_ms, self._kind(state), {"trigger": "confirmed"})]
+
+    @staticmethod
+    def _kind(state: str) -> str:
+        return "lock" if state == "locked" else "unlock"
 
 
 # --------------------------------------------------------------------------
@@ -190,8 +220,9 @@ class RecentFilesSensor(Sensor):
     为什么不用 RecentDocs 注册表：Win11 起那里面存的是二进制 shell item，
     解析它要 COM，容易炸。.lnk 的文件名本身就是文档名，够用且稳。
 
-    已知局限（M0 接受）：只拿到文件名，拿不到完整路径；
-    同名文件会冲突。完整路径需要 IShellLink，留到 M1。
+    路径解析：.lnk 内部的 LinkInfo 里有 LocalBasePath + CommonPathSuffix，
+    拼起来就是完整路径（见 prestage/lnk.py）。解析失败就回退到文件名，
+    不猜、不编。
     """
 
     name = "recent_files"
@@ -206,6 +237,7 @@ class RecentFilesSensor(Sensor):
         self._seen: dict[str, int] | None = None
         self._emit_from = 0
         self._excludes = cfg.excludes()
+        self._resolve = True
 
     def _scan(self) -> dict[str, int]:
         out: dict[str, int] = {}
@@ -226,6 +258,14 @@ class RecentFilesSensor(Sensor):
             return {}
         return out
 
+    def _target_of(self, name: str) -> str | None:
+        """把 .lnk 的文件名解析成目标完整路径。失败返回 None。"""
+        if not self._resolve:
+            return None
+        from . import lnk
+
+        return lnk.read(os.path.join(self._dir, name + ".lnk"))
+
     def poll(self, now_ms: int) -> list[RawEvent]:
         entries = self._scan()
         if self._seen is None:
@@ -240,11 +280,18 @@ class RecentFilesSensor(Sensor):
         ]
         self._emit_from = now_ms
         fresh.sort(key=lambda x: x[1])
+
         events = []
         for name, _mtime in fresh[-self.MAX_EMIT:]:
-            if is_excluded_path(name, self._excludes):
-                continue
-            events.append(RawEvent(now_ms, "file_open", {"name": name}))
+            target = self._target_of(name)
+            if target:
+                if is_excluded_path(target, self._excludes):
+                    continue
+                events.append(RawEvent(now_ms, "file_open", {"name": target}))
+            else:
+                if is_excluded_path(name, self._excludes):
+                    continue
+                events.append(RawEvent(now_ms, "file_open", {"name": name}))
         return events
 
 

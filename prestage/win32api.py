@@ -180,24 +180,54 @@ def last_input_age_s() -> float:
 
 
 def is_desktop_locked() -> bool:
-    """屏幕是否已锁定。
+    """屏幕是否已锁定（单信号版本，保留给外部调用）。
 
-    用 OpenInputDesktop 的失败来判断：锁屏时输入桌面是 Winlogon，
-    普通权限拿不到句柄，返回 NULL + ERROR_ACCESS_DENIED。
-    这不是官方 API，但比解析 WTSINFOEX 稳；失败一律当作"未锁"，
-    宁可多算一个 episode，也不要漏记。
+    新代码请用 `desktop_state()`——单靠 OpenInputDesktop 会在 UAC 提权
+    弹窗、切用户、远程桌面重连这些场景里误判。
+    """
+    return desktop_state() == "locked"
+
+
+# 锁屏时前台进程会变成这两个之一（Win10/11 的锁屏界面）
+_LOCK_PROCESSES = frozenset({"lockapp.exe", "logonui.exe"})
+# UAC 提权弹窗——不是锁屏，但也不该被当成"用户在干活"
+_NEUTRAL_PROCESSES = frozenset({"consent.exe"})
+
+
+def desktop_state() -> str:
+    """'locked' / 'unlocked' / 'unknown'
+
+    三信号合并，比单看 OpenInputDesktop 稳得多：
+      1. 前台进程是 LockApp/LogonUI  → 锁了（最可靠）
+      2. 前台进程是 Consent          → 未知（UAC 弹窗，别下结论）
+      3. 有前台进程                  → 没锁
+      4. 没有前台进程 + 输入桌面被拒  → 锁了
+      5. 其余                        → 未知
+
+    返回 unknown 时调用方应当**保持原状态**，不要翻转。
     """
     if not IS_WINDOWS:
-        return False
+        return "unknown"
     try:
+        fg = foreground_process()
+        if fg:
+            base = fg[1].replace("/", "\\").rsplit("\\", 1)[-1].casefold()
+            if base in _LOCK_PROCESSES:
+                return "locked"
+            if base in _NEUTRAL_PROCESSES:
+                return "unknown"
+            return "unlocked"
+
         ctypes.set_last_error(0)
         h = _user32.OpenInputDesktop(0, False, DESKTOP_READOBJECTS)
         if h:
             _user32.CloseDesktop(h)
-            return False
-        return ctypes.get_last_error() == ERROR_ACCESS_DENIED
+            return "unknown"        # 桌面拿得到但没有前台窗口：多半在切换中
+        if ctypes.get_last_error() == ERROR_ACCESS_DENIED:
+            return "locked"
+        return "unknown"
     except Exception:
-        return False
+        return "unknown"
 
 
 def clipboard_sequence() -> int:
@@ -331,3 +361,64 @@ def network_id() -> str:
         return "offline"
     h = hashlib.sha256("|".join(prefixes).encode()).hexdigest()
     return "net:" + h[:12]
+
+
+# --------------------------------------------------------------------------
+# 自身资源占用（长跑测试用）
+# --------------------------------------------------------------------------
+class PROCESS_MEMORY_COUNTERS(ctypes.Structure):
+    _fields_ = [
+        ("cb", wintypes.DWORD),
+        ("PageFaultCount", wintypes.DWORD),
+        ("PeakWorkingSetSize", ctypes.c_size_t),
+        ("WorkingSetSize", ctypes.c_size_t),
+        ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+        ("QuotaPagedPoolUsage", ctypes.c_size_t),
+        ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+        ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+        ("PagefileUsage", ctypes.c_size_t),
+        ("PeakPagefileUsage", ctypes.c_size_t),
+    ]
+
+
+if IS_WINDOWS:  # pragma: no branch
+    try:
+        _psapi = ctypes.WinDLL("psapi", use_last_error=True)
+        _psapi.GetProcessMemoryInfo.restype = wintypes.BOOL
+        _psapi.GetProcessMemoryInfo.argtypes = [
+            wintypes.HANDLE, ctypes.POINTER(PROCESS_MEMORY_COUNTERS),
+            wintypes.DWORD,
+        ]
+    except OSError:  # pragma: no cover
+        _psapi = None
+    _kernel32.GetProcessHandleCount.restype = wintypes.BOOL
+    _kernel32.GetProcessHandleCount.argtypes = [
+        wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)
+    ]
+
+
+def process_metrics() -> dict:
+    """当前进程的句柄数与工作集大小。拿不到就返回 -1。"""
+    out = {"handles": -1, "working_set": -1}
+    if not IS_WINDOWS:
+        return out
+    try:
+        n = wintypes.DWORD(0)
+        if _kernel32.GetProcessHandleCount(
+            _kernel32.GetCurrentProcess(), ctypes.byref(n)
+        ):
+            out["handles"] = int(n.value)
+    except Exception:
+        pass
+    try:
+        if _psapi is not None:
+            counters = PROCESS_MEMORY_COUNTERS()
+            counters.cb = ctypes.sizeof(PROCESS_MEMORY_COUNTERS)
+            if _psapi.GetProcessMemoryInfo(
+                _kernel32.GetCurrentProcess(), ctypes.byref(counters),
+                counters.cb,
+            ):
+                out["working_set"] = int(counters.WorkingSetSize)
+    except Exception:
+        pass
+    return out

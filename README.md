@@ -19,7 +19,7 @@
 $py = "<用户目录>\.dsh\dsh-runtimes\dsh-primary-runtime\dependencies\python\python.exe"
 $env:PYTHONPATH = "<旧副本>"
 
-# 1. 先自检（会告诉你加密、出网、权限、留存是否都就位）
+# 1. 先自检（加密、ACL、出网、权限、留存是否都就位）
 & $py -m prestage doctor
 
 # 2. 采集（分钟数；0 = 一直跑，Ctrl+C 停）
@@ -34,12 +34,15 @@ $env:PYTHONPATH = "<旧副本>"
 # 5. 人话报告（未闭合循环 + 账本）
 & $py -m prestage report
 
-# 6. 按 TTL 清除；或彻底清空
+# 6. 长跑验证：用合成时钟把 2 万 tick 压进半分钟
+& $py -m prestage soak --ticks 20000
+
+# 7. 按 TTL 清除；或彻底清空
 & $py -m prestage purge
 & $py -m prestage wipe
 ```
 
-数据默认在 `%LOCALAPPDATA%\PreStage\prestage.db`，单文件、加密、可删。
+数据默认在 `%LOCALAPPDATA%\PreStage\prestage.db`，单文件、加密、权限只给当前用户、可删。
 
 ### 跑测试
 
@@ -71,10 +74,14 @@ prestage/
   config.py      配置 + 硬上限（超限直接拒绝，不是警告）
   sanitize.py    归一化 / 脱敏 / 排除判断
   crypto.py      DPAPI 加密，fail closed
-  store.py       SQLite：加密载荷、TTL、secure_delete、体量上限
+  acl.py         DACL 收紧：数据目录只给当前用户
+  logsafe.py     日志/异常脱敏（路径、URL、长哈希）
+  store.py       SQLite：加密载荷、ACL、TTL、secure_delete、体量上限
   win32api.py    ★ 所有 ctypes 调用只在这里
+  lnk.py         手写 MS-SHLLINK 解析（拿完整路径）
   sensors.py     六个探针：前台 / 会话 / 空闲 / 网络 / 最近文件 / 剪贴板类型
-  collector.py   采集循环（哑管道）
+  collector.py   采集循环（哑管道，带自动 purge）
+  soak.py        长跑验证（句柄 / 内存 / 线程 / 库体积）
   episode.py     episode 切分 + 情境指纹
   openloops.py   未闭合的循环（冷启动靠它）
   predict.py     检索式预测（kNN + 核加权投票）
@@ -84,7 +91,8 @@ prestage/
   cli.py         命令行
 
 tools/make_synthetic.py   合成数据（只验证链路，不证明结论）
-tests/                    55 个用例（22 核心 + 29 安全 + 4 端到端）
+tools/smoke_netguard.py   出网守卫冒烟
+tests/                    84 个用例（24 核心 / 42 安全 / 10 lnk / 4 端到端 / 4 长跑）
 ```
 
 ---
@@ -115,28 +123,49 @@ tests/                    55 个用例（22 核心 + 29 安全 + 4 端到端）
 | 17 | 单个探针抛异常不能拖垮进程 | 每探针 try/except + 计数 | `test_sensor_exception_does_not_kill_collector` |
 | 18 | 路径不能当 SQL | 全部走参数绑定 | `test_sql_injection_in_path_is_harmless` |
 | 19 | 预测不能偷看未来 | `predict()` 内部跳过 `started_at >= now` | `test_leakage_guard` |
+| 20 | **同机其他用户读不到库** | 目录 DACL 切断继承，只留当前用户，子文件自动继承 | `test_data_dir_is_protected_and_owner_only`、`test_db_file_inherits_owner_only` |
+| 21 | **ACL 加固失败就拒绝启动** | 设置后立刻读回校验，不对就抛 | `test_hardening_failure_refuses_to_start` |
+| 22 | **日志里不出现路径** | handler 级 RedactingFilter，路径/URL/长哈希替换成占位符 | `test_logger_filter_redacts_at_the_handler` |
+| 23 | **异常消息不进日志** | 采集器只记异常类型名，不记消息 | `test_sensor_exception_message_never_enters_logs` |
+| 24 | **锁屏判定不靠单一信号** | 前台进程 + 输入桌面 两路，加 2 次迟滞 | `test_session_hysteresis_ignores_single_blip` |
+| 25 | **长跑不长资源** | 2 万 tick 后句柄/内存/线程都在阈值内 | `test_no_structural_leak_over_1500_ticks` |
 
 静态扫描（4、5、8）用 `ast` 解析，不匹配字符串——否则文档里写一句
 "我们不做 BitBlt" 就会让测试翻车。
 
+### 实测
+
+```
+长跑 20000 tick（35s，~571 tick/s）
+  句柄   188 → 198   (+10)
+  工作集 26.4MB → 29.4MB  (+3.0MB)
+  线程   1 → 1
+  库体积 13.32MB（2 万条事件，约 666 B/条）
+```
+
 ---
 
-## 已知局限（M0 明确不做的）
+## 已知局限（还没解决的）
 
 | 局限 | 影响 | 打算什么时候解 |
 |---|---|---|
-| 最近文件只有文件名，没有完整路径 | 同名文件会合并 | M1（`IShellLink` / 文件句柄监视）|
 | 没有文件关闭信号 | "未闭合循环"只能靠时间衰减近似 | M1（ETW FileIO 抽样）|
 | 没有应用内文档识别 | 只知道你在 VS Code，不知道在哪个文件 | M1（UI Automation，谨慎）|
 | 没有跨设备 | 手机上的未读消息接不进来 | v2 |
 | 没有执行层 | 这是特性，不是缺陷 | 等 recall@10 ≥ 30% |
+| 库体积线性增长 | 5000 条/天 × 7 天 ≈ 23MB | 可接受；要优化就加 zstd |
+| 非 NTFS 卷 | ACL 加固会失败，需要 `--no-acl` | 已知即可 |
+
+**已解决**：完整路径（`lnk.py` 手写 MS-SHLLINK 解析，本机 393 个快捷方式里
+解析出 122 个真实路径）、长跑泄漏（`soak`）、ACL（`acl.py`）、
+日志明文（`logsafe.py`）、锁屏误判（`desktop_state()` 多信号 + 迟滞）。
 
 ---
 
 ## 下一步
 
 1. **跑两周真数据**，然后看 `replay`。
-2. `recall@10 ≥ 30%` → 进 M1：接上完整路径 + 文件关闭信号，然后写 L0 预取。
+2. `recall@10 ≥ 30%` → 进 M1：接上文件关闭信号，然后写 L0 预取。
 3. `< 30%` → 先分析是"特征不够"还是"行为本来就不可预测"（看 `新颖率`）。
    新颖率 > 50% 的话，不是模型的问题，是这条路本身不成立。
 

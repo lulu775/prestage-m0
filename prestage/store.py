@@ -21,7 +21,9 @@ from typing import Iterable, Iterator
 
 from .config import Config, HARD_CAPS
 from .crypto import Vault
+from .errors import SecurityViolation, Win32Unavailable
 from .sanitize import display_label, hash_text, resource_key
+from . import acl
 
 SCHEMA_VERSION = 1
 
@@ -115,12 +117,16 @@ class Store:
         self._db: sqlite3.Connection | None = None
         self._salt: bytes = b""
         self._day_counts: dict[str, int] = {}
+        self._acl_state: str = "off"
 
     # ------------------------------------------------------------------
     # 生命周期
     # ------------------------------------------------------------------
     def open(self) -> "Store":
         Path(self.cfg.data_dir).mkdir(parents=True, exist_ok=True)
+        self._acl_state = "off"
+        if self.cfg.harden_acl:
+            self._harden_acl()
         db = sqlite3.connect(str(self.cfg.db_path), timeout=5.0)
         db.row_factory = sqlite3.Row
         # secure_delete 必须在任何写入之前设置，否则旧的明文页不会被清零
@@ -131,7 +137,30 @@ class Store:
         db.executescript(_SCHEMA)
         self._db = db
         self._bootstrap_meta()
+        if self.cfg.harden_acl:
+            # 库文件是从目录继承来的：protected 位是 False，但有效权限已经只有本人
+            ok, why = acl.verify(str(self.cfg.db_path), require_protected=False)
+            self._acl_state = "ok" if ok else f"fail:{why}"
+            db.execute(
+                "INSERT OR REPLACE INTO meta(key,value) VALUES(?,?)",
+                ("acl", self._acl_state),
+            )
+            db.commit()
         return self
+
+    def _harden_acl(self) -> None:
+        """把关目录的 DACL 收紧。失败就拒绝启动，不静默放行。"""
+        try:
+            acl.harden(str(self.cfg.data_dir))
+        except (SecurityViolation, Win32Unavailable) as exc:
+            raise SecurityViolation(
+                f"数据目录 ACL 加固失败：{exc}。"
+                "如果这个卷不是 NTFS，请显式关闭 harden_acl。"
+            ) from exc
+        ok, why = acl.verify(str(self.cfg.data_dir))
+        if not ok:
+            raise SecurityViolation(f"数据目录 ACL 校验失败：{why}")
+        self._acl_state = "ok"
 
     def _bootstrap_meta(self) -> None:
         db = self._require()
@@ -189,6 +218,10 @@ class Store:
     @property
     def salt(self) -> bytes:
         return self._salt
+
+    @property
+    def acl_state(self) -> str:
+        return self._acl_state
 
     def meta(self, key: str) -> str | None:
         row = self._require().execute(

@@ -31,12 +31,12 @@ from pathlib import Path
 from unittest import mock
 
 import prestage
-from prestage import netguard, win32api
+from prestage import acl, logsafe, netguard, win32api
 from prestage.collector import Collector
 from prestage.config import Config
 from prestage.crypto import NullVault, make_vault
 from prestage.doctor import run as doctor_run
-from prestage.errors import Win32Unavailable
+from prestage.errors import SecurityViolation, Win32Unavailable
 from prestage.sanitize import display_label, is_excluded
 from prestage.sensors import ClipboardSensor, ForegroundSensor, Sensor, _Guarded
 from prestage.store import RawEvent, Store
@@ -340,7 +340,115 @@ class TestExclusion(unittest.TestCase):
 
 
 # ==========================================================================
-# 8. 注入 / 稳健性
+# 9. 文件系统权限（同机其他用户读不到）
+# ==========================================================================
+class TestAclHardening(unittest.TestCase):
+    def test_data_dir_is_protected_and_owner_only(self):
+        with _store() as s:
+            info = acl.describe(str(s.cfg.data_dir))
+            me = acl.current_user_string()
+            self.assertTrue(info["protected"], "目录 DACL 没切断继承")
+            self.assertEqual(info["ace_count"], 1,
+                             f"目录里有 {info['ace_count']} 个 ACE：{info['sids']}")
+            self.assertEqual(info["sids"], [me])
+            self.assertEqual(s.acl_state, "ok")
+
+    def test_db_file_inherits_owner_only(self):
+        with _store() as s:
+            info = acl.describe(str(s.cfg.db_path))
+            me = acl.current_user_string()
+            self.assertEqual(info["ace_count"], 1)
+            self.assertEqual(info["sids"], [me])
+
+    def test_verify_rejects_unhardened_dir(self):
+        d = _tmpdir()
+        ok, why = acl.verify(str(d))
+        # 没加固过的目录不该通过（这条依赖默认 ACL 不是"单用户且受保护"）
+        self.assertFalse(ok, f"未加固的目录竟然通过了：{why}")
+
+    def test_verify_uses_protected_flag_when_mocked(self):
+        d = _tmpdir()
+        fake = {"protected": False, "ace_count": 1, "sids": ["x"]}
+        with mock.patch.object(acl, "describe", return_value=fake):
+            ok, why = acl.verify(str(d))
+        self.assertFalse(ok)
+        self.assertIn("继承", why)
+
+    def test_hardening_failure_refuses_to_start(self):
+        cfg = Config(data_dir=_tmpdir())
+        with mock.patch.object(
+            acl, "harden", side_effect=SecurityViolation("拒绝访问")
+        ), mock.patch.object(acl, "verify", return_value=(False, "拒绝访问")):
+            with self.assertRaises(SecurityViolation):
+                Store(cfg, make_vault(True)).open()
+
+    def test_hardening_is_idempotent(self):
+        d = _tmpdir()
+        acl.harden(str(d))
+        acl.harden(str(d))
+        ok, _ = acl.verify(str(d))
+        self.assertTrue(ok)
+
+    def test_acl_state_written_to_meta(self):
+        with _store() as s:
+            self.assertEqual(s.meta("acl"), "ok")
+
+    def test_disabling_acl_is_flagged_by_doctor(self):
+        cfg = Config(data_dir=_tmpdir(), harden_acl=False)
+        with Store(cfg, make_vault(True)) as s:
+            checks = {c.name: c for c in doctor_run(cfg, s)}
+            self.assertFalse(checks["数据目录 ACL"].ok)
+
+
+# ==========================================================================
+# 10. 日志与异常脱敏
+# ==========================================================================
+class TestLogRedaction(unittest.TestCase):
+    def test_redact_strips_windows_paths(self):
+        s = logsafe.redact(f"打开 C:\\Users\\bob\\机密\\{CANARY}.docx 失败")
+        self.assertNotIn(CANARY, s)
+        self.assertNotIn("Users", s)
+        self.assertIn("<path>", s)
+
+    def test_redact_strips_spaces_in_path(self):
+        s = logsafe.redact(r"C:\Program Files\Secret App\CANARY.exe 崩了")
+        self.assertNotIn("CANARY", s)
+        self.assertNotIn("Program Files", s)
+
+    def test_redact_strips_urls_and_hashes(self):
+        s = logsafe.redact("https://ex.com/a?token=" + CANARY + " " + "a" * 64)
+        self.assertNotIn(CANARY, s)
+        self.assertIn("<url>", s)
+        self.assertIn("<hash>", s)
+
+    def test_logger_filter_redacts_at_the_handler(self):
+        import io
+
+        buf = io.StringIO()
+        logsafe.setup(verbose=True, sink=buf)
+        logsafe.get("test").info("文件 %s", f"C:\\secret\\{CANARY}.docx")
+        out = buf.getvalue()
+        self.assertNotIn(CANARY, out)
+        self.assertIn("<path>", out)
+
+    def test_sensor_exception_message_never_enters_logs(self):
+        import io
+
+        class Boom(Sensor):
+            name = "boom"
+
+            def poll(self, now_ms):
+                raise RuntimeError(f"C:\\secret\\{CANARY}.docx")
+
+        buf = io.StringIO()
+        logsafe.setup(verbose=True, sink=buf)
+        with _store() as store:
+            Collector(store.cfg, store, sensors=[Boom()]).run(duration_s=0.3)
+        self.assertNotIn(CANARY, buf.getvalue())
+
+
+# ==========================================================================
+# 11. 注入 / 稳健性
 # ==========================================================================
 class TestRobustness(unittest.TestCase):
     def test_sql_injection_in_path_is_harmless(self):

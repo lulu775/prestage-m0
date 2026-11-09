@@ -10,7 +10,7 @@ import os
 import platform
 from dataclasses import dataclass
 
-from . import netguard, win32api
+from . import acl, netguard, win32api
 from .config import HARD_CAPS, Config
 from .crypto import make_vault, selftest
 from .errors import Win32Unavailable
@@ -74,6 +74,19 @@ def run(cfg: Config, store: Store | None = None) -> list[Check]:
         )
         n = store.event_count()
         checks.append(Check("事件存量", True, f"{n} 条"))
+
+    # 文件系统权限
+    if cfg.harden_acl:
+        ok_dir, why_dir = acl.verify(str(cfg.data_dir))
+        checks.append(Check("数据目录 ACL", ok_dir, why_dir, critical=True))
+        if store is not None:
+            ok_db, why_db = acl.verify(str(cfg.db_path), require_protected=False)
+            checks.append(Check("库文件 ACL", ok_db, why_db, critical=True))
+    else:
+        checks.append(
+            Check("数据目录 ACL", False,
+                  "harden_acl 已关闭——同机其他用户可能读到库文件", critical=False)
+        )
 
     # TTL
     checks.append(

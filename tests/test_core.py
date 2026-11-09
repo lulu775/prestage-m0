@@ -243,5 +243,42 @@ class TestSensors(unittest.TestCase):
         self.assertEqual([e.payload["name"] for e in evs], ["新文档.docx"])
 
 
+    def test_session_hysteresis_ignores_single_blip(self):
+        from prestage.sensors import SessionSensor
+
+        sensor = SessionSensor()
+        states = iter(
+            ["unlocked", "locked", "unlocked", "locked", "locked", "unknown"]
+        )
+        with mock.patch("prestage.win32api.desktop_state",
+                        side_effect=lambda: next(states)):
+            first = sensor.poll(1)      # 首次建立基线
+            blip = sensor.poll(2)       # 闪一下 → 不动
+            back = sensor.poll(3)       # 回到原状态 → 不动
+            pending = sensor.poll(4)    # 第 1 次 locked
+            confirmed = sensor.poll(5)  # 第 2 次 locked → 翻转
+            unknown = sensor.poll(6)    # 未知 → 保持
+
+        self.assertEqual([e.kind for e in first], ["unlock"])
+        self.assertEqual(blip, [])
+        self.assertEqual(back, [])
+        self.assertEqual(pending, [])
+        self.assertEqual([e.kind for e in confirmed], ["lock"])
+        self.assertEqual(unknown, [])
+
+    def test_desktop_state_signals(self):
+        from prestage import win32api
+
+        cases = [
+            ((1, "C:\\Windows\\System32\\LogonUI.exe"), "locked"),
+            ((1, "C:\\Windows\\System32\\LockApp.exe"), "locked"),
+            ((1, "C:\\Windows\\System32\\consent.exe"), "unknown"),
+            ((1, "C:\\apps\\code.exe"), "unlocked"),
+        ]
+        for ret, expected in cases:
+            with mock.patch.object(win32api, "foreground_process", return_value=ret):
+                self.assertEqual(win32api.desktop_state(), expected, ret)
+
+
 if __name__ == "__main__":
     unittest.main()
