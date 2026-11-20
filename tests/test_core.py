@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import os
+import sqlite3
 import tempfile
 import time
 import unittest
@@ -64,6 +65,21 @@ class TestConfigCaps(unittest.TestCase):
         cfg = _cfg()
         self.assertTrue(any(str(cfg.data_dir).lower() in e
                             for e in cfg.excludes()))
+
+    def test_cli_can_set_recent_files_poll(self):
+        """experiment 口径：--recent-files-poll-s 1.0 必须真的进到 Config。"""
+        from types import SimpleNamespace
+
+        from prestage.cli import _make_cfg
+
+        base = dict(data_dir=None, insecure=False, no_acl=False, verbose=False)
+        default = _make_cfg(SimpleNamespace(recent_files_poll_s=None, **base))
+        self.assertEqual(default.recent_files_poll_s, 5.0)
+        fast = _make_cfg(SimpleNamespace(recent_files_poll_s=1.0, **base))
+        self.assertEqual(fast.recent_files_poll_s, 1.0)
+        # 越界仍然由 Config 拒绝，不能从 CLI 绕过硬下限
+        with self.assertRaises(ConfigError):
+            _make_cfg(SimpleNamespace(recent_files_poll_s=0.1, **base))
 
 
 class TestSanitize(unittest.TestCase):
@@ -415,6 +431,28 @@ class TestStoreLimits(unittest.TestCase):
             label = s.resource_label(rid)
         with Store(cfg, make_vault(True)) as s:
             self.assertEqual(s.resource_label(rid), label)
+
+    def test_ledger_failure_does_not_fail_committed_write(self):
+        """缺陷 A：提交成功之后账本写不进去，不能把整批数据判成写失败。"""
+        cfg = Config(data_dir=Path(tempfile.mkdtemp()), max_events_per_day=2)
+        base = self._noon_ms()
+        boom = sqlite3.OperationalError("database is locked")
+        with Store(cfg, make_vault(True)) as s:
+            with mock.patch.object(s, "ledger", side_effect=boom):
+                ins, drop = s.add_events(
+                    [RawEvent(base + i, "x", {}) for i in range(3)]
+                )
+            # 返回值不受账本影响：2 条已提交，1 条被限流
+            self.assertEqual((ins, drop), (2, 1))
+            self.assertEqual(s.event_count(), 2)
+            # 缓存/库计数也没被那次异常带歪
+            day = time.strftime("%Y-%m-%d", time.localtime(base / 1000))
+            self.assertEqual(s.day_count(day), 2)
+            with mock.patch.object(s, "ledger", side_effect=boom):
+                self.assertEqual(
+                    s.add_events([RawEvent(base + 10, "x", {})]), (0, 1)
+                )
+            self.assertEqual(s.event_count(), 2)
 
 
 if __name__ == "__main__":

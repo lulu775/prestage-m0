@@ -1,5 +1,62 @@
 # 变更记录
 
+## v0.3.2 — 2026-11-20
+
+交接文档列出的两处已知缺陷（A/B）修掉，并把"主指标怎么算"从对话里落成文件。
+这一步的性质是**上真实数据前的最后一段工程**：不碰 schema、不写执行层、不做第四轮安全自审。
+测试 111 → 132，全绿。
+
+### 修复
+
+- **缺陷 A：提交之后还能抛** — `store.add_events` 在事件已提交后写
+  "throttled" 账本；`ledger()` 一旦因 BUSY 抛异常，一次**成功的写入**会被
+  `_flush` 判成失败：`stats.events` 少记一整批、`_fail_streak += 1`，可能把健康
+  的采集器一路推到停机。现在账本走 `ledger_quietly()`：失败只记 debug 日志、
+  回滚残留事务，返回值不受影响。`purge()` 的 `purged` 账本同样处理。
+  证据：`test_ledger_failure_does_not_fail_committed_write`、
+  `test_throttle_ledger_failure_is_not_a_store_failure`。
+- **缺陷 B：`_flush` 没按错误码分流** — 过去所有异常一视同仁，BUSY 也算故障：
+  连续约 35 秒拿不到写锁就停机，且每次 BUSY 的批次直接丢弃、不重试。
+  现在按 `sqlite_errorcode & 0xFF` 分三类：
+  - `5/6`（BUSY / LOCKED）：不是故障。不计入停机 streak，批次留在
+    `_pending` 里（上限 `max_queue`），按 `2s → 4s → … → 30s` 退避后补写；
+    新增 `stats.busy_errors` 单列，CLI 输出写明"持锁重试，批次已补写"。
+  - `8/13`（READONLY / FULL）：重试不会好，**第一次就停机**，标记文件记
+    `failures=1`，不再白刷 4 条日志。
+  - 其它：维持原来的 `1s → 60s` 退避、连续 5 次停机。
+  证据：`test_busy_is_not_counted_as_failure_and_keeps_batch`、
+  `test_busy_batch_is_written_after_lock_released`、
+  `test_locked_is_treated_like_busy`、`test_readonly_halts_immediately`、
+  `test_disk_full_halts_immediately`、
+  `test_real_sqlite_busy_is_recovered`（真拿一把写锁，不是 mock）。
+
+### 新增
+
+- **主指标 `time_to_first_file_open`** — `prestage/metrics.py` + `prestage metrics`
+  命令。只读 episode / working_set / event / ledger，不写库、不改 schema。
+  输出：分母、中位数、P25/P75、95% bootstrap CI、三类单列（<30s / 无 file_open /
+  右删失）、`no_file_ratio`、覆盖率（运行 − 锁屏）、决策门判定。
+  `--json` 给机器读；判定码 `stop / candidates / m1 / insufficient` 写进 JSON，
+  防止事后口头改口径。
+- **`analysis-spec.md`** — 把 HANDOVER §6 的口径定稿：主指标定义、为什么不用
+  pre-focus、三个偏差、分母与互斥排除、coverage 公式、决策门与 CI 规则、
+  bootstrap 参数与种子、合成数据验收用例。实现与文档冲突时以文档为准。
+- **`Store.ledger_all()`** — 按写入顺序返回全部账本，覆盖率要靠它拼运行区间。
+- **`--recent-files-poll-s`** — 把实验口径变成可执行参数。默认 5.0s 会把主指标
+  中位数抬高约 2.5s（10s 阈值上的 25% 偏差），实验期必须显式设 1.0；
+  越界值仍由 `Config` 硬拒绝，不能从 CLI 绕过。
+- **9 个存储故障用例 + 11 个主指标用例 + 1 个 CLI 口径用例**
+  （`tests/test_metrics.py` 新文件），含"40 分钟单应用零切换"回归用例：
+  它落进 `<30s` 单列，不会被误算成 40 分钟，也不会被并进分母；
+  以及"两段采集"用例：kill 重启后 coverage 按两段分别计入。
+
+### 明确没做（按交接文档 §8）
+
+- 不改 schema：跑数据前改 schema 会让所有现有库打不开。
+- 不写执行层（L0/L1）：前提是主指标先出数。
+- 不做第四轮安全自审：安全层的终止条件是"漏洞不在承诺范围内"，不是"找不到漏洞了"。
+- 单拍截断优先级、lock 不进 episode、replay pool 混 0：仍 parked，留给 M1。
+
 ## v0.3.1 — 2026-11-09
 
 第三轮不做"再找十个洞"，只做三件事：让存储失败可见、让威胁模型可审计、让宿主不被日志污染。

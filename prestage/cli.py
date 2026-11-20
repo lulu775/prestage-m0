@@ -22,7 +22,17 @@ import sys
 import time
 from pathlib import Path
 
-from . import doctor, episode, logsafe, netguard, openloops, recovery, replay, soak
+from . import (
+    doctor,
+    episode,
+    logsafe,
+    metrics,
+    netguard,
+    openloops,
+    recovery,
+    replay,
+    soak,
+)
 from . import __version__
 from .collector import Collector
 from .config import Config
@@ -39,12 +49,19 @@ def _setup_console() -> None:
 
 
 def _make_cfg(args) -> Config:
+    extra = {}
+    # 实验期必须把最近文件轮询压到 1s：默认 5s 会把主指标中位数抬高约 2.5s，
+    # 在 10s 的决策门上就是 25% 的系统性偏差（analysis-spec.md §3）。
+    poll = getattr(args, "recent_files_poll_s", None)
+    if poll is not None:
+        extra["recent_files_poll_s"] = poll
     cfg = Config(
         data_dir=Path(args.data_dir).expanduser() if args.data_dir else
         Config().data_dir,
         encrypt=not args.insecure,
         harden_acl=not getattr(args, "no_acl", False),
         verbose=getattr(args, "verbose", False),
+        **extra,
     )
     return cfg
 
@@ -97,11 +114,16 @@ def cmd_run(args) -> int:
         minutes = args.minutes
         print(f"采集开始：{minutes} 分钟，数据目录 {cfg.data_dir}")
         stats = col.run(duration_s=minutes * 60 if minutes else None)
-        print(
+        line = (
             f"采集结束：ticks={stats.ticks} events={stats.events} "
             f"dropped={stats.dropped} errors={stats.errors} "
             f"store_errors={stats.store_errors}"
         )
+        if stats.busy_errors:
+            # BUSY 是"别的连接持锁"，不是故障：批次已经补写了，单独说清楚，
+            # 免得用户把 busy=3 当成三次数据丢失。
+            line += f" busy={stats.busy_errors}（持锁重试，批次已补写）"
+        print(line)
         if stats.per_sensor:
             for name, n in sorted(stats.per_sensor.items()):
                 print(f"  {name:<14} {n}")
@@ -147,6 +169,19 @@ def cmd_replay(args) -> int:
         else:
             print(replay.format_report(res))
         return 0 if res.passed else 3
+    finally:
+        store.close()
+
+
+def cmd_metrics(args) -> int:
+    cfg, store = _open(args)
+    try:
+        res = metrics.evaluate(store, bootstrap_iters=args.bootstrap)
+        if args.json:
+            print(json.dumps(res.as_dict(), ensure_ascii=False, indent=2))
+        else:
+            print(metrics.format_report(res))
+        return 0
     finally:
         store.close()
 
@@ -253,6 +288,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--no-acl", action="store_true",
                    help="不做目录权限收紧（只在非 NTFS 卷上才该用）")
     p.add_argument("--verbose", action="store_true")
+    p.add_argument(
+        "--recent-files-poll-s", type=float, default=None,
+        help="最近文件轮询间隔（秒）。实验期建议 1.0；默认 5.0 会抬高主指标约 2.5s",
+    )
     p.add_argument("--version", action="version",
                    version=f"prestage {__version__}")
 
@@ -271,6 +310,12 @@ def build_parser() -> argparse.ArgumentParser:
     sp = sub.add_parser("replay", help="离线回放评估")
     sp.add_argument("--json", action="store_true")
     sp.set_defaults(func=cmd_replay)
+
+    sp = sub.add_parser("metrics", help="主指标 time_to_first_file_open（决策门）")
+    sp.add_argument("--json", action="store_true")
+    sp.add_argument("--bootstrap", type=int, default=2_000,
+                    help="bootstrap 重采样次数（0 = 关掉，退回点估计）")
+    sp.set_defaults(func=cmd_metrics)
 
     sp = sub.add_parser("report", help="可读报告")
     sp.add_argument("--limit", type=int, default=12)

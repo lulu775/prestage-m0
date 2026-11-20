@@ -1,60 +1,68 @@
-预置层（Pre-Stage Layer） v0.3.1 —— 构建清单
+预置层（Pre-Stage Layer） v0.3.2 —— 构建清单
 ========================================================
-构建时间   2026-11-09 21:05:50
-版本       prestage 0.3.1
-运行环境   Python 3.12.14 / Windows-10-10.0.19045-SP0
-文件数     36
-总行数     7073
+构建时间   2026-11-20 18:44:56
+版本       prestage 0.3.2
+运行环境   3.13.9 / Windows-11-10.0.26300-SP0
+文件数     40
+总行数     8675
 
 测试
 --------------------------------------------------------
 python -m unittest discover -s tests -t .
-111 passed  (35 核心 / 58 安全 / 10 lnk / 4 端到端 / 4 长跑)
+132 passed  (37 核心 / 66 安全 / 10 lnk / 4 端到端 / 4 长跑 / 11 主指标)
 
-git 历史（v0.3 之前）
+git 历史（v0.3.2 之前）
 --------------------------------------------------------
-4d8bb85 2026-11-09 修掉 M0 交付时列出的五个短板
-e4af820 2026-11-09 M0: 采集层 + 离线回放 + 29 条安全边界测试
-本包在 v0.3 基础上做定向修复（存储失败退避/停机、NullHandler、威胁模型三分类），
+dc8894d 2026-11-09 v0.3.1 存储故障可见化 + 三桶承诺表        106 → 111 测试
+c43c44a 2026-11-09 v0.3.0 第二轮自审，19 处缺陷修复           84 → 106 测试
+46c5bb6 2026-11-09 v0.2.0 版本号 + 变更记录
+4d8bb85 2026-11-09 v0.2   修掉 M0 交付时列出的五个短板        55 → 84 测试
+e4af820 2026-11-09 M0     采集层 + 离线回放 + 29 条安全测试
+
+本包在 v0.3.1 基础上修缺陷 A/B、加主指标 metrics 与 analysis-spec，
 不含 .git 元数据。
 
 文件清单（sha256 前 16 位）
 --------------------------------------------------------
-0ea4df1568ac5ed0       121    14行  .gitignore
-5c1603d2f191ac5f     10017   175行  CHANGELOG.md
-72d26d90016828ed       336     9行  prestage/__init__.py
-935a1c1166b0c1ea        48     3行  prestage/__main__.py
-e7a846a5f387ceee     12447   315行  prestage/acl.py
-794707ed8a21daa8     11011   319行  prestage/cli.py
-fb4da5d7a7af2c4d     12700   299行  prestage/collector.py
-a89110312ace2453      4814   130行  prestage/config.py
-7d63d302ff8733dd      5006   146行  prestage/crypto.py
-21477735def39d05      5942   168行  prestage/doctor.py
-17024b77d63220c4      5788   183行  prestage/episode.py
-997339be98a0ffd0       367    15行  prestage/errors.py
-025e7435d36de266      4802   149行  prestage/lnk.py
-1ea11bb42bb4ef9e      3974   100行  prestage/logsafe.py
-1606d946759c6571      2818    89行  prestage/netguard.py
-fb64084e6ef54a12      2237    64行  prestage/openloops.py
-93d279ff1cff8fc2      3621   120行  prestage/predict.py
-02b2de56eb3330de      2168    71行  prestage/recovery.py
-048a254333fe4eb3      6472   170行  prestage/replay.py
-3776b3566670d9b9      4952   149行  prestage/sanitize.py
-5d5a27c8a817e27e     12661   354行  prestage/sensors.py
-f2e65473473bb530      7048   192行  prestage/soak.py
-9ba28684a83e2914     22330   590行  prestage/store.py
-163b9f07e4dbf236     14725   424行  prestage/win32api.py
-37396e9e857f1db6      6654    70行  promises.md
-8d832dadfc7d16d6     11813   229行  README.md
-4b6f64c6969bd8a6      1106    36行  run_tests.ps1
-e3b0c44298fc1c14         0     0行  tests/__init__.py
-a4435a9dd46607b1     17492   421行  tests/test_core.py
-39aa5d94abfa7448      4778   145行  tests/test_lnk.py
-8355149d4f7cce76      3354    83行  tests/test_pipeline.py
-74431fad6528c5a4     29640   755行  tests/test_security.py
-982bba0ac85c5d0f      2224    58行  tests/test_soak.py
-eaf8bce2448167e8      5068   153行  tools/make_synthetic.py
-20924745c3c1a55a      1544    58行  tools/smoke_netguard.py
-9f9f7855c9c6b5c8     37728   817行  设计文档-v0.1.md
+0ea4df1568ac5ed0        121     14行  .gitignore
+c1a190d479d8b0c9      10901    264行  analysis-spec.md
+2f2d2673e6d617a9      13932    232行  CHANGELOG.md
+cc2fc824816c1754      11249    232行  HANDOVER.md
+dbb124529ffc2f36        336      9行  prestage\__init__.py
+935a1c1166b0c1ea         48      3行  prestage\__main__.py
+e7a846a5f387ceee      12447    315行  prestage\acl.py
+191d59c9338eb2f1      12636    364行  prestage\cli.py
+33a3178f31b394da      17494    422行  prestage\collector.py
+a89110312ace2453       4814    130行  prestage\config.py
+7d63d302ff8733dd       5006    146行  prestage\crypto.py
+21477735def39d05       5942    168行  prestage\doctor.py
+17024b77d63220c4       5788    183行  prestage\episode.py
+997339be98a0ffd0        367     15行  prestage\errors.py
+025e7435d36de266       4802    149行  prestage\lnk.py
+1ea11bb42bb4ef9e       3974    100行  prestage\logsafe.py
+364d6be08535ab86      13228    358行  prestage\metrics.py
+1606d946759c6571       2818     89行  prestage\netguard.py
+fb64084e6ef54a12       2237     64行  prestage\openloops.py
+93d279ff1cff8fc2       3621    120行  prestage\predict.py
+02b2de56eb3330de       2168     71行  prestage\recovery.py
+048a254333fe4eb3       6472    170行  prestage\replay.py
+3776b3566670d9b9       4952    149行  prestage\sanitize.py
+5d5a27c8a817e27e      12661    354行  prestage\sensors.py
+f2e65473473bb530       7048    192行  prestage\soak.py
+544b403911048eee      24073    625行  prestage\store.py
+163b9f07e4dbf236      14725    424行  prestage\win32api.py
+fff95ed4a8e11b3a       7467     73行  promises.md
+13d1ce938a6e5f50      14276    254行  README.md
+4b6f64c6969bd8a6       1106     36行  run_tests.ps1
+e3b0c44298fc1c14          0      0行  tests\__init__.py
+d41c95dfcbd95ef0      19491    459行  tests\test_core.py
+39aa5d94abfa7448       4778    145行  tests\test_lnk.py
+757093bb6fda4093       8627    219行  tests\test_metrics.py
+8355149d4f7cce76       3354     83行  tests\test_pipeline.py
+124576bf08714583      37983    958行  tests\test_security.py
+982bba0ac85c5d0f       2224     58行  tests\test_soak.py
+eaf8bce2448167e8       5068    153行  tools\make_synthetic.py
+20924745c3c1a55a       1544     58行  tools\smoke_netguard.py
+9f9f7855c9c6b5c8      37728    817行  设计文档-v0.1.md
 
 注意：不含 .git、__pycache__、数据库与 WAL 文件。

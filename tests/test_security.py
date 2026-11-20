@@ -663,6 +663,39 @@ class TestStorageFailurePolicy(unittest.TestCase):
         def poll(self, now_ms):
             return [RawEvent(now_ms, "foreground", {"app": "C:/x/a.exe"})]
 
+    class Two(Sensor):
+        name = "two"
+
+        def poll(self, now_ms):
+            return [
+                RawEvent(now_ms, "foreground", {"app": "C:/x/a.exe"}),
+                RawEvent(now_ms, "file_open", {"name": "b.md"}),
+            ]
+
+    class CodeStore:
+        """按指定 SQLite 错误码失败；成功之后把批次记下来。
+
+        `fail_for` 次失败之后开始成功，用来验证 BUSY 的批次真的被补写。
+        """
+
+        def __init__(self, code: int, fail_for: int = 10 ** 9):
+            self.code = code
+            self.fail_for = fail_for
+            self.calls = 0
+            self.written: list[RawEvent] = []
+
+        def add_events(self, batch):
+            self.calls += 1
+            if self.calls <= self.fail_for:
+                exc = sqlite3.OperationalError("database is locked")
+                exc.sqlite_errorcode = self.code
+                raise exc
+            self.written.extend(batch)
+            return len(batch), 0
+
+        def ledger(self, *args, **kwargs):
+            pass
+
     def test_store_failure_backs_off_then_halts(self):
         cfg = Config(data_dir=_tmpdir(), poll_interval_s=0.25)
         boom = self.BoomStore()
@@ -706,6 +739,143 @@ class TestStorageFailurePolicy(unittest.TestCase):
         finally:
             recovery.clear_mark(cfg)
 
+    def test_busy_is_not_counted_as_failure_and_keeps_batch(self):
+        """BUSY 不等于故障：连续 8 次持锁也不能停机，批次一条不丢。"""
+        cfg = Config(data_dir=_tmpdir(), poll_interval_s=0.25)
+        busy = self.CodeStore(5)
+        col = Collector(cfg, busy, sensors=[self.One()])
+        recovery.clear_mark(cfg)
+        t = 1_000_000
+        try:
+            for i in range(8):
+                col.step(t + i * 30_000)
+
+            self.assertFalse(col.halted)
+            self.assertFalse(col.stats.halted)
+            self.assertEqual(busy.calls, 8)
+            self.assertEqual(col.stats.busy_errors, 8)
+            self.assertEqual(col.stats.store_errors, 8)
+            # 一次普通失败都没有：busy 不进入停机 streak
+            self.assertEqual(col._fail_streak, 0)
+            # 批次全部留着，没有按丢弃计
+            self.assertEqual(col.stats.dropped, 0)
+            self.assertEqual(len(col._pending), 8)
+            self.assertIsNone(recovery.read_mark(cfg))
+        finally:
+            recovery.clear_mark(cfg)
+
+    def test_busy_batch_is_written_after_lock_released(self):
+        """锁放开后，上一轮没写进去的批次必须补写，而不是被丢弃。"""
+        cfg = Config(data_dir=_tmpdir(), poll_interval_s=0.25)
+        busy = self.CodeStore(5, fail_for=2)
+        col = Collector(cfg, busy, sensors=[self.One()])
+        t = 1_000_000
+
+        col.step(t)          # 第 1 次：忙，退避 2s
+        col.step(t + 2_000)  # 第 2 次：忙，退避 4s
+        self.assertEqual(len(col._pending), 2)
+        self.assertEqual(col.stats.dropped, 0)
+
+        col.step(t + 10_000)  # 锁已放开：pending 2 条 + 本轮 1 条一起写
+        self.assertEqual(len(busy.written), 3)
+        self.assertEqual(col.stats.events, 3)
+        self.assertEqual(col.stats.dropped, 0)
+        self.assertEqual(col.stats.busy_errors, 2)
+        self.assertEqual(col._retry_at_ms, 0)
+        self.assertFalse(col.halted)
+
+    def test_locked_is_treated_like_busy(self):
+        cfg = Config(data_dir=_tmpdir(), poll_interval_s=0.25)
+        locked = self.CodeStore(6)
+        col = Collector(cfg, locked, sensors=[self.One()])
+        col.step(1_000_000)
+        self.assertFalse(col.halted)
+        self.assertEqual(col.stats.busy_errors, 1)
+        self.assertEqual(len(col._pending), 1)
+
+    def test_readonly_halts_immediately(self):
+        """只读库重试不会好：一次就要停，不能等满 5 次。"""
+        cfg = Config(data_dir=_tmpdir(), poll_interval_s=0.25)
+        ro = self.CodeStore(8)
+        col = Collector(cfg, ro, sensors=[self.One()])
+        recovery.clear_mark(cfg)
+        t = 1_000_000
+        try:
+            col.step(t)
+            self.assertTrue(col.halted)
+            self.assertEqual(ro.calls, 1)
+            self.assertEqual(col.stats.store_errors, 1)
+            self.assertIn("立即停止", col.stats.halt_reason)
+
+            mark = recovery.read_mark(cfg)
+            self.assertIsNotNone(mark)
+            self.assertEqual(mark["failures"], 1)
+
+            col.step(t + 60_000)
+            self.assertEqual(ro.calls, 1)
+        finally:
+            recovery.clear_mark(cfg)
+
+    def test_disk_full_halts_immediately(self):
+        cfg = Config(data_dir=_tmpdir(), poll_interval_s=0.25)
+        full = self.CodeStore(13)
+        col = Collector(cfg, full, sensors=[self.One()])
+        recovery.clear_mark(cfg)
+        try:
+            col.step(1_000_000)
+            self.assertTrue(col.halted)
+            self.assertEqual(full.calls, 1)
+            self.assertIn("立即停止", col.stats.halt_reason)
+        finally:
+            recovery.clear_mark(cfg)
+
+    def test_real_sqlite_busy_is_recovered(self):
+        """真拿一把写锁：不是 mock，验的就是 sqlite_errorcode 这条路。"""
+        with _store() as store:
+            store._require().execute("PRAGMA busy_timeout=50")
+            blocker = sqlite3.connect(
+                str(store.cfg.db_path), timeout=0, isolation_level=None
+            )
+            try:
+                blocker.execute("BEGIN IMMEDIATE")
+                col = Collector(store.cfg, store, sensors=[self.One()])
+                t = 1_000_000
+                col.step(t)
+
+                self.assertFalse(col.halted)
+                self.assertEqual(col.stats.busy_errors, 1)
+                self.assertEqual(col.stats.store_errors, 1)
+                self.assertEqual(col.stats.dropped, 0)
+                self.assertEqual(len(col._pending), 1)
+                self.assertEqual(store.event_count(), 0)
+            finally:
+                blocker.rollback()
+                blocker.close()
+
+            col.step(t + 3_000)     # 2s 退避窗口之后
+            self.assertEqual(store.event_count(), 2)
+            self.assertEqual(col.stats.events, 2)
+            self.assertEqual(col.stats.busy_errors, 1)
+            self.assertFalse(col.halted)
+
+    def test_throttle_ledger_failure_is_not_a_store_failure(self):
+        """限流账本写不进去（缺陷 A）：数据已提交，不能反过来判成写失败。"""
+        cfg = Config(
+            data_dir=_tmpdir(), poll_interval_s=0.25, max_events_per_day=1
+        )
+        with Store(cfg, make_vault(True)) as store:
+            col = Collector(cfg, store, sensors=[self.Two()])
+            with mock.patch.object(
+                store, "ledger", side_effect=sqlite3.OperationalError("locked")
+            ):
+                col.step(1_000_000)
+
+            self.assertFalse(col.halted)
+            self.assertEqual(col.stats.events, 1)
+            self.assertEqual(col.stats.dropped, 1)
+            self.assertEqual(col.stats.store_errors, 0)
+            self.assertEqual(store.event_count(), 1)
+
     def test_clean_run_clears_stale_failure_mark(self):
         with _store() as store:
             recovery.write_mark(
@@ -717,6 +887,39 @@ class TestStorageFailurePolicy(unittest.TestCase):
             self.assertFalse(stats.halted)
             self.assertGreaterEqual(stats.ticks, 1)
             self.assertIsNone(recovery.read_mark(store.cfg))
+
+    def test_busy_only_run_clears_stale_failure_mark(self):
+        """BUSY 重试成功的一次采集是干净的：旧停机标记必须能撤掉。"""
+        cfg = Config(data_dir=_tmpdir(), poll_interval_s=0.25)
+        store = Store(cfg, make_vault(True)).open()
+        try:
+            recovery.write_mark(
+                cfg, failures=3, error_type="OSError",
+                ts_ms=int(time.time() * 1000),
+            )
+            real_add = store.add_events
+            state = {"n": 0}
+
+            def flaky(batch):
+                state["n"] += 1
+                if state["n"] == 1:
+                    exc = sqlite3.OperationalError("database is locked")
+                    exc.sqlite_errorcode = 5
+                    raise exc
+                return real_add(batch)
+
+            col = Collector(cfg, store, sensors=[self.One()])
+            with mock.patch.object(store, "add_events", side_effect=flaky), \
+                    mock.patch("prestage.collector.BUSY_RETRY_BASE_S", 0.001):
+                stats = col.run(duration_s=1.0)
+
+            self.assertFalse(stats.halted)
+            self.assertEqual(stats.busy_errors, 1)
+            self.assertGreaterEqual(stats.events, 1)
+            self.assertIsNone(recovery.read_mark(cfg))
+        finally:
+            store.close()
+            recovery.clear_mark(cfg)
 
     def test_doctor_reports_previous_storage_failure(self):
         cfg = Config(data_dir=_tmpdir())

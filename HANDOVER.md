@@ -1,9 +1,10 @@
 # 交接文档
 
 > 预置层（Pre-Stage Layer）· M0
-> 版本 0.3.1 ｜ 提交 `dc8894d` ｜ 111 个测试全绿 ｜ 交接日期 2026-11-20
+> 版本 0.3.2 ｜ 132 个测试全绿 ｜ 交接日期 2026-11-20
 
-**如果你只读三份**：这份 → `设计文档-v0.1.md`（为什么做）→ `promises.md`（安全边界在哪）。
+**如果你只读三份**：这份 → `设计文档-v0.1.md`（为什么做）→ `analysis-spec.md`（数据出来怎么判）。
+安全边界在哪看 `promises.md`。
 
 ---
 
@@ -16,7 +17,7 @@ M0 的全部目的，是回答一个问题——
 
 > 人坐下来之后的"找东西"时间，到底有多长？够不够养活一个系统。
 
-**这个问题还没有答案。** 代码写完了，数据一天都没采。
+**这个问题还没有答案。** 代码和口径都齐了，真实数据一天都没采。
 
 ---
 
@@ -25,11 +26,13 @@ M0 的全部目的，是回答一个问题——
 | 阶段 | 状态 |
 |---|---|
 | 设计（M0 方案） | ✅ 冻结在 `设计文档-v0.1.md`（含附录 A 的实现偏差） |
-| 采集层 | ✅ 6 个探针，111 个测试，长跑 2 万 tick 无泄漏 |
+| 采集层 | ✅ 6 个探针，132 个测试，长跑 2 万 tick 无泄漏 |
 | 离线分析管线 | ✅ episode 切分 / 检索式预测 / recall@k |
+| 主指标 | ✅ `metrics`：`time_to_first_file_open` + 95% CI + 覆盖率 + 决策门 |
 | 安全边界 | ✅ 按三桶定稿（`promises.md`） |
-| **真实数据** | ❌ **0 天** |
-| 分析口径 | ⚠️ 已讨论定稿，**还没落成 `analysis-spec.md`** ← 见 §6 |
+| 分析口径 | ✅ **已落成 `analysis-spec.md`**，实现与测试同步 |
+| 存储故障 | ✅ 缺陷 A/B 已修：BUSY 不再误停机，批次会补写 |
+| **真实数据** | ❌ **0 天**（只跑了 2 分钟链路 pilot：120 tick / 9 事件 / exit 0） |
 | 执行层（L0/L1） | ❌ 按设计，**在数据出来之前不许写** |
 
 ---
@@ -37,26 +40,26 @@ M0 的全部目的，是回答一个问题——
 ## 3. 资产清单
 
 ```
-E:\作业\
-├── prestage-v0.3.1.zip          ← 交付包（含本文件）
-└── 预置层\                       ← git 仓库，工作副本
-    ├── HANDOVER.md              ← 本文件
-    ├── README.md                ← 怎么跑
-    ├── CHANGELOG.md             ← v0.1 → v0.3.1 每一处修改的理由
-    ├── promises.md              ← 承诺表：不变量 / 护栏 / 非目标
-    ├── 设计文档-v0.1.md          ← 设计与论证（第 20 节是一页纸总结）
-    ├── prestage\                ← 21 个模块
-    ├── tests\                   ← 111 个用例
-    └── tools\                   ← 合成数据、出网冒烟
+<项目根>\                  ← git 仓库，工作副本（从 <旧副本> 拷贝）
+├── HANDOVER.md                 ← 本文件
+├── README.md                   ← 怎么跑
+├── analysis-spec.md            ← 分析口径定稿：跑数据前必读
+├── CHANGELOG.md                ← v0.1 → v0.3.2 每一处修改的理由
+├── promises.md                 ← 承诺表：不变量 / 护栏 / 非目标 / 可靠性
+├── 设计文档-v0.1.md             ← 设计与论证（第 20 节是一页纸总结）
+├── prestage\                   ← 21 个模块 + `__init__` / `__main__`
+├── tests\                      ← 132 个用例（含 `test_metrics.py`）
+└── tools\                      ← 合成数据、出网冒烟
 ```
 
-**git 历史**（五个提交，每个都对应一次实质变更）：
+**git 历史**（每个提交对应一次实质变更）：
 
 ```
-dc8894d  v0.3.1  存储故障可见化 + 三桶承诺表      106 → 111 测试
-c43c44a  v0.3.0  第二轮自审，19 处缺陷修复         84 → 106
+本次   v0.3.2  修缺陷 A/B + 主指标 metrics + analysis-spec     111 → 132 测试
+dc8894d  v0.3.1  存储故障可见化 + 三桶承诺表                        106 → 111 测试
+c43c44a  v0.3.0  第二轮自审，19 处缺陷修复                           84 → 106 测试
 46c5bb6  v0.2.0  版本号 + 变更记录
-4d8bb85  v0.2    修掉 M0 交付时列出的五个短板      55 → 84
+4d8bb85  v0.2    修掉 M0 交付时列出的五个短板                        55 → 84 测试
 e4af820  M0      采集层 + 离线回放 + 29 条安全测试
 ```
 
@@ -65,161 +68,133 @@ e4af820  M0      采集层 + 离线回放 + 29 条安全测试
 ## 4. 怎么跑
 
 ```powershell
-$py = "python"          # 3.12+，无第三方依赖
-$env:PYTHONPATH = "<旧副本>"
+$py = "python"                        # 3.12+，无第三方依赖
+$env:PYTHONPATH = "<项目根>"
 
-& $py -m prestage doctor                 # 自检（12 项，任一 critical 红就别跑）
-& $py -m prestage run --minutes 30       # 采集
-& $py -m prestage analyze                # 切 episode / 建工作集
-& $py -m prestage replay                 # recall@k（exit 0=过检查点，3=没过）
-& $py -m prestage report                 # 人话报告
-& $py -m prestage soak --ticks 20000     # 长跑验证
+& $py -m prestage doctor              # 自检（12 项，任一 critical 红就别跑）
+& $py -m prestage run --minutes 30    # 采集
+& $py -m prestage analyze             # 切 episode / 建工作集
+& $py -m prestage replay              # recall@k（exit 0=过检查点，3=没过）
+& $py -m prestage metrics             # 主指标 + 决策门（M0 的真正产出）
+& $py -m prestage report              # 人话报告
+& $py -m prestage soak --ticks 20000  # 长跑验证
+```
+
+实验期必须加这个开关（否则主指标被系统性抬高约 2.5s）：
+
+```powershell
+& $py -m prestage --recent-files-poll-s 1.0 run --minutes 30
 ```
 
 数据在 `%LOCALAPPDATA%\PreStage\prestage.db`：单文件、DPAPI 加密、DACL 只给当前用户、7 天 TTL。
-
-跑测试：`.\run_tests.ps1`（或 `python -m unittest discover -s tests -t .`）
-
----
-
-## 5. 已知缺陷（没修，交接给下一位）
-
-两处，都不在测试覆盖里，都会在**跑真实数据时**咬人。
-
-### 缺陷 A：`store.py::add_events` 提交之后还能抛
-
-```python
-if rows:
-    with db:                       # ← 已提交
-        db.executemany(...)
-    inserted = len(rows)
-
-if dropped:
-    self.ledger("throttled", ...)  # ← 这里仍可能抛（BUSY）
-```
-
-`ledger()` 在提交之后写库并 commit。它抛异常时，`_flush` 会把一次**成功的写入**判成失败：
-
-- `stats.events` 少记一整批（`inserted` 随异常丢了）
-- `_fail_streak += 1`，可能把健康的采集器一路推到停机
-
-**修法**：把 `if dropped:` 那一段包进 `try/except`，失败只记账不影响返回值。
-约 4 行。**不会丢数据，但会丢统计、并制造假故障。**
-
-### 缺陷 B：`collector.py::_flush` 没按错误码分流
-
-所有异常一视同仁 → BUSY 也算故障。时间窗口：
-
-```
-第1次失败 → 退避 1s
-第2次     → 2s
-第3次     → 4s
-第4次     → 8s
-第5次     → 停机
-每次尝试本身还有 5s 的 busy_timeout
-```
-
-**连续约 35 秒拿不到写锁就会停机**——备份、杀毒、自己在另一个窗口跑 `analyze`，都够。
-
-后果：采集停下、写"存储故障"标记、退出码 5，而磁盘什么事都没有。
-而且每一次 BUSY 的批次是**直接丢弃**的（`stats.dropped += len(batch)`），不会重试。
-
-**修法**：
-
-```python
-code = getattr(exc, "sqlite_errorcode", None)
-main = (code & 0xFF) if code else None
-if main in (5, 6):        # BUSY / LOCKED —— 不计入 streak，长退避
-    ...
-if main in (8, 13):       # READONLY / FULL —— 立刻停
-    ...
-```
-
-约 10 行。**这是上真实数据前唯一必须先修的代码。**
+跑测试：`.\run_tests.ps1`（或 `python -m unittest discover -s tests -t .`）。
 
 ---
 
-## 6. 分析口径（**已定稿，但还没写成文件**）
+## 5. 这一版修掉的两处缺陷（原 §5）
 
-这些结论只存在于对话里，如果不落到纸面就会丢。下一位请先把它写成
-`analysis-spec.md` 再动数据。
+两处都在交接时列过，现在有测试守着。
 
-### 主指标：`time_to_first_file_open`
+### 缺陷 A：`store.add_events` 提交之后还能抛 —— 已修
+
+事件提交成功后写 "throttled" 账本；`ledger()` 一旦因 BUSY 抛异常，一次**成功的写入**
+会被 `_flush` 判成失败（`stats.events` 少记整批、`_fail_streak += 1`，可能把健康采集器
+推到停机）。现在账本走 `ledger_quietly()`：失败只记 debug、回滚残留事务，不影响返回值。
+证据：`test_ledger_failure_does_not_fail_committed_write`、
+`test_throttle_ledger_failure_is_not_a_store_failure`。
+
+### 缺陷 B：`_flush` 没按错误码分流 —— 已修
+
+现在按 `sqlite_errorcode & 0xFF` 分三类：
+
+| 错误码 | 含义 | 处置 |
+|---|---|---|
+| `5 / 6` | BUSY / LOCKED（别的连接持锁） | **不算故障**：不计停机 streak，批次留在 `_pending`（上限 4096），`2s → 4s → … → 30s` 退避后补写；`stats.busy_errors` 单列 |
+| `8 / 13` | READONLY / FULL | **第一次就停机**，标记文件记 `failures=1`，不再空刷 4 条日志 |
+| 其它 | IO 错误 / 未知 | 原策略：`1s → 60s` 退避，连续 5 次停机 |
+
+证据：`test_busy_is_not_counted_as_failure_and_keeps_batch`、
+`test_busy_batch_is_written_after_lock_released`、`test_locked_is_treated_like_busy`、
+`test_readonly_halts_immediately`、`test_disk_full_halts_immediately`、
+`test_real_sqlite_busy_is_recovered`（真拿一把写锁，不是 mock）。
+
+### 剩下的风险（不是缺陷，是边界）
+
+1. **BUSY 永久持锁**：采集器不会停机，也不会丢批次，但 `_pending` 有 4096 条上限；
+   真锁死很久时会开始丢新事件（计入 `dropped`）。日志是 debug 级，正常看不到。
+2. **主指标口径窄**：只覆盖"时长 ≥ 30s 且有 file_open"的会话。深度专注、继续工作、
+   纯浏览都被单列，不能外推（`analysis-spec.md` §4）。
+3. **coverage 依赖账本配对**：清账本 / 强杀会让覆盖率偏低。偏低只会让结论更保守。
+4. **pilot 只跑了 2 分钟**：链路通了（exit 0、事件入库、episode 能切），但**只读注入、
+   kill 重启、cap 投影这三项还没在真机上验**。这三项在 §7 的清单里。
+
+---
+
+## 6. 分析口径（定稿在 `analysis-spec.md`）
+
+这里只留摘要，细节以 `analysis-spec.md` 为准。
+
+### 主指标
 
 ```
-min(first_touch of file 资源) − episode.started_at
+time_to_first_file_open = min(first_touch of file 资源) − episode.started_at
 ```
 
-**为什么不用 pre-focus**（曾经想用的指标，已废弃）：
-
-`ForegroundSensor` 只在**切换时**发事件。一个人专注写 40 分钟，事件表里只有
-一条记录 → 被 15 分钟 gap 切成若干个空 episode → 没有"持续聚焦" →
-记成"未收敛"。**人越专注，越会被统计成"一直没收敛"，方向是反的。**
-
-而且在输入层面，"深度专注"和"人已离开"是同一个信号（都是没有输入）。
-M0 的传感器分辨率区分不了，再多敏感性分析也补不回不存在的信息。
-——这条留给 M1（有文件关闭 + 窗口标题之后再做）。
+**不用 pre-focus。** `ForegroundSensor` 只在切换时发事件：一个人专注写 40 分钟，
+事件表里只有一条记录 → 被 15 分钟 gap 切成空 episode → 记成"未收敛"。
+**人越专注，越会被统计成"一直没收敛"，方向是反的。** 这条留给 M1。
 
 ### 三个必须写死的偏差
 
-1. **分辨率 = `recent_files_poll_s`**。事件时间戳是轮询时刻，不是打开时刻，
-   误差 `[0, poll_interval]`，中位数被抬高约半个轮询周期。
-   实验期设 `recent_files_poll_s = 1.0`（默认 5.0 → 抬高 2.5s，在 10s 阈值上是 25%）。
-
-2. **"没有 file_open" 不是随机缺失**。它包含两类：继续已有工作（本来就不需要找）、
-   纯浏览/聊天（没有文档可开）。**前者恰恰是 L1 的目标人群**（睡眠唤醒、应用还开着，
-   永远不会有 file_open）。所以结论只能写成"**冷启动 / 需要重新打开文档的会话**的
-   延迟"，不能外推到全体。
-
-3. **它是"到第一次打开文档的时间"，不是"搜索时间"**。中间可能包含读邮件、开会、发呆。
-   方向保守：这个数小 → 确实没价值；这个数大 → 只能说"存在 X 秒的文档获取延迟"，
-   **不能说"可省 X 秒"**。
+1. **分辨率 = `recent_files_poll_s`**：事件时间戳是轮询时刻。实验期设 1.0
+   （默认 5.0 → 中位数抬高约 2.5s，在 10s 阈值上是 25%）。
+2. **"没有 file_open" 不是随机缺失**：包含"继续已有工作"（L1 的目标人群）和
+   "纯浏览/聊天"。结论只能写成"冷启动 / 需要重新打开文档的会话"，不能外推到全体。
+3. **它是"到第一次打开文档的时间"，不是"搜索时间"**。方向保守：小 → 确实没价值；
+   大 → 只能说"存在 X 秒的文档获取延迟"，**不能说"可省 X 秒"**。
 
 ### 分母与排除（全部单列，不许静默跳过）
 
 ```
-分母 = 时长 ≥ 30s 且 有 file_open 的 episode
-单列：时长 ≥ 30s 但无 file_open 的占比（"确实没打开文档"）
-单列：时长 < 30s 的数量（既不能证有也不能证无，别并进分母）
+分母 = 时长 ≥ 30s 且 有 file_open 且 非右删失 的 episode
+单列：时长 < 30s
+单列：时长 ≥ 30s 但无 file_open（并报 no_file / (measured + no_file)）
 单列：右删失（最后一个 episode 没有 lock）
-单列：coverage 不足
+单列：coverage（运行 − 锁屏 / 窗口）
 ```
 
-**coverage = 墙钟 − 锁屏 − 进程未运行。不要减 idle**——idle 既可能是离开也可能是
-在读，拿一个含义不明的信号扣分母等于把假设写进去。idle 单独报。
+**coverage 不要减 idle**——idle 既可能是离开也可能是在读。
 
 ### 决策门
 
-| `time_to_first_file_open` 中位数 | 结论 |
+| 中位数 | 结论 |
 |---|---|
 | < 10s | 不做执行层，recall 再高也不做 |
 | 10–30s | 只做候选提示，不做自动执行 |
 | > 30s | 值得进 M1 |
 
-**报 95% bootstrap CI。CI 跨过阈值 → 结论写"数据不足"，不写"接近不做"。**
-
-### 其它已定的工程细节
-
-- 同刻事件用 `ORDER BY ts, id`，Python 侧再排一次 `(ts, id)`
-- 分析脚本**先过合成数据**（含"40 分钟单应用零切换"用例），再接真实数据
-- 三天只够粗判：15–24 个 episode，中位数贴边就是贴边
+**报 95% bootstrap CI（2000 次，种子 20261120）。CI 跨过阈值 → 写"数据不足"，
+不写"接近不做"。** 有效样本 < 10 也写"数据不足"。
 
 ---
 
 ## 7. 下一步的正确顺序
 
 ```
-1. 修 A、B（约 15 行）→ 补单测
-2. pilot（30 分钟）：
+1. 30 分钟 pilot（在目标机器上，用 --recent-files-poll-s 1.0）：
    ├─ 正常跑，确认 event_count 在涨、doctor 干净、退出码 0
    ├─ 只读注入：data_dir 指向拒绝写的位置 → 退出码 5、%TEMP% 标记出现
    ├─ BUSY 注入：另开连接持写锁 30 秒 → 不误停（这一条验的就是缺陷 B）
-   ├─ kill 重启：segment +1、计数继承、coverage 能算出两段
+   ├─ kill 重启：两段 collector_started/stopped、计数继承、metrics 的 coverage 能算出两段
    └─ cap 投影：24h 事件量 > 80% 上限就先调 max_events_per_day
-3. 写 analysis-spec.md 定稿
-4. 跑三天（任务计划，用户级，不要管理员）
-5. 出数 → 决策门
+2. 跑三天（任务计划，用户级，不要管理员）：
+   & $py -m prestage --recent-files-poll-s 1.0 run --minutes 0
+3. analyze → metrics + replay，两个检查点一起看
+4. 两个都过 → 进 M1；任一不过 → 先分析"特征不够"还是"行为不可预测"（看新颖率）
 ```
+
+**三天只够粗判**：15–24 个 episode，中位数贴边就是贴边。要分层（工作日/周末、
+冷启动/继续工作）至少两周。
 
 ---
 
@@ -228,8 +203,9 @@ M0 的传感器分辨率区分不了，再多敏感性分析也补不回不存�
 - **不要再做一轮安全自审。** 安全层的终止条件是"漏洞不在承诺范围内"，
   不是"找不到漏洞了"。见 `promises.md`。第四轮只会增加复杂度和误报。
 - **不要在跑数据前改 schema。** 改了之后所有现有库都打不开（提示语还教你删库）。
-- **不要用 pre-focus。** 见 §6。
+- **不要用 pre-focus。** 见 §6 和 `analysis-spec.md` §2。
 - **不要先写执行层。** L0/L1 的前提是 §6 的那个数字。
+- **不要在看到数字之后改口径。** 要改就改 `analysis-spec.md` 的版本号，并说明为什么。
 
 ---
 
@@ -244,6 +220,7 @@ M0 的传感器分辨率区分不了，再多敏感性分析也补不回不存�
 | 触发靠情境，不靠时钟 | 开机时间方差 ±40 分钟，且决定行为的是日历和未闭合循环 |
 | 图省事不做 COM，手写 MS-SHLLINK | 常驻进程里 COM 是引用计数和线程套间的噩梦；实测 393 个快捷方式解析出 122 个真路径 |
 | 安全只做到"不防同用户恶意代码" | 同权限下 Python 层防不住；要做到就得换架构（AppContainer / 低权限账户 / IPC） |
+| 存储按 SQLite 错误码分流，而不是一视同仁 | BUSY 是"别人在写"，磁盘满是"写不进去"，两种事不该走同一条停机策略 |
 
 ---
 
@@ -251,5 +228,5 @@ M0 的传感器分辨率区分不了，再多敏感性分析也补不回不存�
 
 M0 的价值不是它做了什么，是它**能多便宜地告诉你这条路通不通**。
 
-代码已经够用了。现在缺的不是第 112 个测试，是三天真实数据。
-先修那 15 行，再跑 pilot，然后闭嘴等三天。
+代码、口径、决策门都齐了。现在缺的不是第 133 个测试，是三天真实数据。
+先跑 pilot，再让机器自己跑三天，然后看 `metrics` 的判定码。

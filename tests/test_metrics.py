@@ -1,0 +1,219 @@
+"""主指标测试：口径、分母、排除、覆盖率、决策门。
+
+合成数据只验证"算得对不对"，不证明任何现实数字。
+所有时间都从固定基准出发，不依赖运行时的时钟。
+"""
+
+from __future__ import annotations
+
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from statistics import median
+
+from prestage import episode, metrics
+from prestage.config import Config
+from prestage.crypto import make_vault
+from prestage.store import RawEvent, Store
+
+BASE = 1_700_000_000_000          # 2023-11-14 左右，固定
+MIN = 60_000
+
+
+def _mk_store(events: list[RawEvent]) -> Store:
+    cfg = Config(
+        data_dir=Path(tempfile.mkdtemp(prefix="prestage-metrics-")),
+        max_events_per_day=20_000,
+    )
+    store = Store(cfg, make_vault(True)).open()
+    store.add_events(events)
+    eps, working = episode.build(
+        list(store.iter_events()), cfg, store.upsert_resource
+    )
+    store.replace_episodes(eps, working)
+    return store
+
+
+def _sitting(
+    start: int,
+    file_after_s: float | None,
+    length_s: int,
+    app: str = "C:/x/a.exe",
+) -> list[RawEvent]:
+    """一次"坐下来"：解锁 → 前台 → （可选）开文件 → 锁屏。"""
+    evs = [
+        RawEvent(start, "unlock", {"trigger": "state"}),
+        RawEvent(start + 1_000, "foreground", {"app": app}),
+    ]
+    if file_after_s is not None:
+        evs.append(
+            RawEvent(start + int(file_after_s * 1000), "file_open", {"name": "a.md"})
+        )
+    evs.append(RawEvent(start + length_s * 1000, "lock", {"trigger": "state"}))
+    return evs
+
+
+class TestDenominator(unittest.TestCase):
+    def test_buckets_are_exclusive_and_reported(self):
+        t = BASE
+        evs: list[RawEvent] = []
+        evs += _sitting(t, 5, 60)                  # 5s   → 分母
+        evs += _sitting(t + 2 * MIN, 45, 120)      # 45s  → 分母
+        evs += _sitting(t + 4 * MIN, None, 90)     # 无 file → 单列
+        evs += _sitting(t + 6 * MIN, 2, 10)        # <30s → 单列
+        evs += [                                   # 末尾没有 lock → 右删失
+            RawEvent(t + 8 * MIN, "unlock", {"trigger": "state"}),
+            RawEvent(t + 8 * MIN + 1_000, "foreground", {"app": "C:/x/a.exe"}),
+            RawEvent(t + 8 * MIN + 7_000, "file_open", {"name": "b.md"}),
+        ]
+        store = _mk_store(evs)
+        try:
+            res = metrics.evaluate(store)
+            self.assertEqual(res.episodes, 5)
+            self.assertEqual(res.measured, 2)
+            self.assertEqual(res.short, 1)
+            self.assertEqual(res.no_file, 1)
+            self.assertEqual(res.censored, 1)
+            self.assertAlmostEqual(res.median_s, 25.0)
+            self.assertAlmostEqual(res.no_file_ratio, 1 / 3)
+            # 样本不足 10 个：只能写数据不足
+            self.assertEqual(res.verdict.code, "insufficient")
+        finally:
+            store.close()
+
+    def test_empty_db_is_safe(self):
+        cfg = Config(data_dir=Path(tempfile.mkdtemp(prefix="prestage-metrics-")))
+        with Store(cfg, make_vault(True)) as store:
+            res = metrics.evaluate(store)
+            self.assertEqual(res.episodes, 0)
+            self.assertEqual(res.measured, 0)
+            self.assertEqual(res.verdict.code, "insufficient")
+            json.dumps(res.as_dict(), ensure_ascii=False)   # 必须可序列化
+
+
+class TestBootstrapAndGate(unittest.TestCase):
+    def test_ci_is_deterministic_and_brackets_median(self):
+        vals = [3.0, 8.0, 12.0, 20.0, 25.0, 31.0, 44.0]
+        a = metrics.bootstrap_median_ci(vals, iters=500)
+        b = metrics.bootstrap_median_ci(vals, iters=500)
+        self.assertEqual(a, b)
+        self.assertLessEqual(a[0], median(vals))
+        self.assertGreaterEqual(a[1], median(vals))
+
+    def test_single_value_ci_collapses(self):
+        self.assertEqual(metrics.bootstrap_median_ci([7.5]), (7.5, 7.5))
+
+    def test_gate_thresholds(self):
+        self.assertEqual(metrics.decide(5, 3, 8, 50).code, "stop")
+        # 阈值本身算进"候选"：10 和 30 都是闭区间端点
+        self.assertEqual(metrics.decide(10, 10, 10, 50).code, "candidates")
+        self.assertEqual(metrics.decide(30, 30, 30, 50).code, "candidates")
+        self.assertEqual(metrics.decide(29.5, 22, 30.0, 50).code, "candidates")
+        self.assertEqual(metrics.decide(40, 32, 55, 50).code, "m1")
+
+    def test_gate_refuses_to_call_it_when_ci_crosses(self):
+        # CI 跨过 10s：不能写"接近不做"，只能写"数据不足"
+        self.assertEqual(metrics.decide(20, 8, 25, 50).code, "insufficient")
+        # CI 跨过 30s
+        self.assertEqual(metrics.decide(25, 15, 33, 50).code, "insufficient")
+        # 样本太少
+        self.assertEqual(metrics.decide(5, 3, 8, 9).code, "insufficient")
+        self.assertEqual(metrics.decide(0, 0, 0, 0).code, "insufficient")
+
+
+class TestSteadyBehaviour(unittest.TestCase):
+    def test_steady_20s_lands_in_candidates(self):
+        t = BASE
+        evs: list[RawEvent] = []
+        for i in range(12):
+            evs += _sitting(t + i * 2 * MIN, 20, 60)
+        store = _mk_store(evs)
+        try:
+            res = metrics.evaluate(store)
+            self.assertEqual(res.measured, 12)
+            self.assertAlmostEqual(res.median_s, 20.0)
+            self.assertAlmostEqual(res.ci_low_s, 20.0)
+            self.assertAlmostEqual(res.ci_high_s, 20.0)
+            self.assertEqual(res.verdict.code, "candidates")
+        finally:
+            store.close()
+
+    def test_forty_minute_single_app_zero_switch(self):
+        """40 分钟单应用零切换：输入上"深度专注"与"人已离开"同信号。
+
+        当前切分只认事件间隔，这种会话会落进 <30s 的单列。这是已知的口径
+        限制（见 analysis-spec.md），不能把它误算进分母，也不能把它吹成 40 分钟。
+        """
+        t = BASE
+        evs = [
+            RawEvent(t, "unlock", {"trigger": "state"}),
+            RawEvent(t + 1_000, "foreground", {"app": "C:/x/code.exe"}),
+            RawEvent(t + 40 * MIN, "lock", {"trigger": "state"}),
+        ]
+        store = _mk_store(evs)
+        try:
+            res = metrics.evaluate(store)
+            self.assertEqual(res.episodes, 1)
+            self.assertEqual(res.short, 1)
+            self.assertEqual(res.no_file, 0)
+            self.assertEqual(res.measured, 0)
+        finally:
+            store.close()
+
+
+class TestCoverage(unittest.TestCase):
+    def test_coverage_deducts_locked_time(self):
+        t = BASE
+        evs: list[RawEvent] = []
+        for i in range(4):
+            evs += _sitting(t + i * 2 * MIN, 10, 60)
+        store = _mk_store(evs)
+        try:
+            store.ledger("collector_started", "test", ts=t - 1_000)
+            store.ledger("collector_stopped", "test", ts=t + 8 * MIN)
+            res = metrics.evaluate(store)
+            # 窗口 ≈ 8 分钟，其中一半时间是锁屏 → 有效覆盖 ≈ 50%
+            self.assertAlmostEqual(res.wall_s, (8 * MIN + 1_000) / 1000, places=0)
+            self.assertAlmostEqual(res.coverage, 0.5, delta=0.05)
+            self.assertAlmostEqual(res.locked_s, 4 * 60, delta=1)
+        finally:
+            store.close()
+
+    def test_two_run_segments_are_summed(self):
+        """kill 重启之后是两段采集：覆盖率必须按两段分别计入。"""
+        t = BASE
+        store = _mk_store(
+            _sitting(t, 10, 60) + _sitting(t + 20 * MIN, 10, 60)
+        )
+        try:
+            store.ledger("collector_started", "seg1", ts=t - 1_000)
+            store.ledger("collector_stopped", "seg1", ts=t + 6 * MIN)
+            store.ledger("collector_started", "seg2", ts=t + 20 * MIN)
+            store.ledger("collector_stopped", "seg2", ts=t + 26 * MIN)
+
+            runs = metrics._run_intervals(store.ledger_all(), t + 26 * MIN)
+            self.assertEqual(
+                runs,
+                [(t - 1_000, t + 6 * MIN), (t + 20 * MIN, t + 26 * MIN)],
+            )
+            res = metrics.evaluate(store)
+            # 两段各 6 分钟（第一段多了 1 秒的启动前余量）
+            self.assertAlmostEqual(res.run_s, 721, delta=1)
+            self.assertIsNotNone(res.coverage)
+            self.assertGreater(res.coverage, 0.0)
+        finally:
+            store.close()
+
+    def test_no_ledger_means_unknown_coverage(self):
+        t = BASE
+        store = _mk_store(_sitting(t, 12, 60))
+        try:
+            res = metrics.evaluate(store)
+            self.assertIsNone(res.coverage)
+        finally:
+            store.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

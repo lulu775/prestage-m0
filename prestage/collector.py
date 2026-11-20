@@ -33,6 +33,34 @@ STORE_RETRY_BASE_S = 1.0
 STORE_RETRY_MAX_S = 60.0
 STORE_MAX_CONSECUTIVE_FAILURES = 5
 
+# SQLite 主错误码（扩展码 & 0xFF 之后）。
+SQLITE_BUSY = 5
+SQLITE_LOCKED = 6
+SQLITE_READONLY = 8
+SQLITE_FULL = 13
+
+# BUSY / LOCKED 不是故障：别的连接（备份、杀毒、另一个 analyze）只是暂时
+# 持锁。这类错误不计入停机 streak，批次留在内存里等下一轮补写；退避更保守，
+# 因为锁通常几秒内就放开了。
+BUSY_ERROR_CODES = (SQLITE_BUSY, SQLITE_LOCKED)
+BUSY_RETRY_BASE_S = 2.0
+BUSY_RETRY_MAX_S = 30.0
+
+# 只读 / 磁盘满：重试不会好，立刻停机。等满 5 次才停只会多刷 4 条日志。
+FATAL_ERROR_CODES = (SQLITE_READONLY, SQLITE_FULL)
+
+
+def sqlite_main_code(exc: BaseException) -> int | None:
+    """取 SQLite 主错误码；不是 SQLite 异常就返回 None。
+
+    Python 3.11+ 的 sqlite3 异常带 `sqlite_errorcode`（可能是扩展码，
+    例如 BUSY_RECOVERY=261），低 8 位才是主码。
+    """
+    code = getattr(exc, "sqlite_errorcode", None)
+    if not isinstance(code, int):
+        return None
+    return code & 0xFF
+
 
 @dataclass
 class Stats:
@@ -41,6 +69,7 @@ class Stats:
     dropped: int = 0
     errors: int = 0
     store_errors: int = 0
+    busy_errors: int = 0
     purges: int = 0
     started_at: int = 0
     stopped_at: int = 0
@@ -65,6 +94,10 @@ class Collector:
         self._retry_at_ms = 0
         self._halted = False
         self._halt_reason = ""
+        # BUSY / LOCKED 专用状态：不写进去的批次留在这里，下一轮合并重试。
+        self._busy_streak = 0
+        self._busy_waiting = False
+        self._pending: list[RawEvent] = []
 
     # ------------------------------------------------------------------
     @property
@@ -127,69 +160,150 @@ class Collector:
         return batch
 
     def _flush(self, batch: list[RawEvent], now_ms: int) -> None:
-        if not batch or self._halted:
+        if self._halted:
             return
-        # 退避窗口内不碰存储：磁盘已经满了，每个 tick 重试只会刷日志，
-        # 而且会把唯一还能写日志的力气也耗掉。事件按丢弃计，仍然算进统计。
+        # 上一轮因为 BUSY 没写进去的批次接回来一起写；老的在前，保持事件顺序。
+        if self._pending:
+            batch = self._pending + batch
+            self._pending = []
+        if not batch:
+            return
+        # 退避窗口内不碰存储。BUSY 的批次已经攒着了，继续留住；普通故障
+        # （磁盘满/IO 错误）的批次继续丢弃——攒下来只会把内存也吃掉。
         if now_ms < self._retry_at_ms:
-            self.stats.dropped += len(batch)
+            if self._busy_waiting:
+                self._retain(batch)
+            else:
+                self.stats.dropped += len(batch)
             return
         try:
             inserted, dropped = self.store.add_events(batch)
         except Exception as exc:
-            self.stats.errors += 1
-            self.stats.store_errors += 1
-            self.stats.dropped += len(batch)
-            self._fail_streak += 1
-            delay_s = min(
-                STORE_RETRY_MAX_S,
-                STORE_RETRY_BASE_S * (2 ** (self._fail_streak - 1)),
-            )
-            self._retry_at_ms = now_ms + int(delay_s * 1000)
-            log.warning(
-                "写入失败（连续 %d 次），%ds 后重试：%s",
-                self._fail_streak,
-                int(delay_s),
-                type(exc).__name__,
-            )
-            if self._fail_streak >= STORE_MAX_CONSECUTIVE_FAILURES:
-                self._halt(now_ms, type(exc).__name__)
+            self._on_store_error(exc, batch, now_ms)
             return
         # 写成功才重置：一次成功就说明磁盘/锁的瞬时问题过去了。
-        if self._fail_streak:
-            log.info("存储写入恢复（此前连续失败 %d 次）", self._fail_streak)
-            self._fail_streak = 0
-            self._retry_at_ms = 0
+        if self._fail_streak or self._busy_streak:
+            log.info(
+                "存储写入恢复（此前连续失败 %d 次，忙等 %d 次）",
+                self._fail_streak,
+                self._busy_streak,
+            )
+        self._fail_streak = 0
+        self._busy_streak = 0
+        self._busy_waiting = False
+        self._retry_at_ms = 0
         self.stats.events += inserted
         self.stats.dropped += dropped
 
-    def _halt(self, now_ms: int, error_type: str) -> None:
-        """连续失败到上限：停机，并留下数据目录之外能看到的证据。
+    def _retain(self, batch: list[RawEvent]) -> None:
+        """把没写进去的批次留在内存里等下一轮补写；有硬上限。
+
+        上限复用 max_queue：忙等通常只有几秒，攒不到这么多；真攒到上限说明
+        锁了很久，这时候丢新事件也比吃光内存好。
+        """
+        if not batch:
+            return
+        room = HARD_CAPS["max_queue"] - len(self._pending)
+        if room <= 0:
+            self.stats.dropped += len(batch)
+            return
+        if len(batch) > room:
+            self.stats.dropped += len(batch) - room
+            batch = batch[:room]
+        self._pending.extend(batch)
+
+    def _on_store_error(
+        self, exc: BaseException, batch: list[RawEvent], now_ms: int
+    ) -> None:
+        """按 SQLite 错误码分流。三类错误的处置完全不同。"""
+        main = sqlite_main_code(exc)
+        self.stats.errors += 1
+        self.stats.store_errors += 1
+
+        if main in FATAL_ERROR_CODES:
+            # 只读 / 磁盘满：重试不会好。立刻停机，别让用户以为采集还在跑。
+            self.stats.dropped += len(batch)
+            self._halt(
+                now_ms,
+                type(exc).__name__,
+                failures=1,
+                reason=f"存储不可写（{type(exc).__name__}，SQLite 错误码 {main}），立即停止",
+            )
+            return
+
+        if main in BUSY_ERROR_CODES:
+            # 别的连接持锁：不是故障，不停机、不丢批次，长退避后重试。
+            self.stats.busy_errors += 1
+            self._busy_streak += 1
+            self._busy_waiting = True
+            self._retain(batch)
+            delay_s = min(
+                BUSY_RETRY_MAX_S,
+                BUSY_RETRY_BASE_S * (2 ** (self._busy_streak - 1)),
+            )
+            self._retry_at_ms = now_ms + int(delay_s * 1000)
+            log.debug(
+                "存储忙（连续 %d 次），%ds 后重试：%s",
+                self._busy_streak,
+                int(delay_s),
+                type(exc).__name__,
+            )
+            return
+
+        # 其它（IO 错误、未知 SQLite 码）：普通退避 + 连续失败上限停机。
+        self.stats.dropped += len(batch)
+        self._fail_streak += 1
+        delay_s = min(
+            STORE_RETRY_MAX_S,
+            STORE_RETRY_BASE_S * (2 ** (self._fail_streak - 1)),
+        )
+        self._retry_at_ms = now_ms + int(delay_s * 1000)
+        log.warning(
+            "写入失败（连续 %d 次），%ds 后重试：%s",
+            self._fail_streak,
+            int(delay_s),
+            type(exc).__name__,
+        )
+        if self._fail_streak >= STORE_MAX_CONSECUTIVE_FAILURES:
+            self._halt(now_ms, type(exc).__name__)
+
+    def _halt(
+        self,
+        now_ms: int,
+        error_type: str,
+        *,
+        failures: int | None = None,
+        reason: str | None = None,
+    ) -> None:
+        """连续失败到上限（或遇到不可恢复错误）：停机，并留下数据目录之外能看到的证据。
 
         停机不是"放弃"：磁盘满时继续跑只会让用户以为采集正常。标记文件
         必须写在 %TEMP%，因为数据目录这时正是写不进去的那一个。
         """
         if self._halted:
             return
+        n = self._fail_streak if failures is None else int(failures)
         self._halted = True
-        self._halt_reason = (
-            f"连续 {self._fail_streak} 次写入失败（{error_type}）"
-        )
+        # 停机时手里还可能攥着 BUSY 期间攒下的批次：它们写不出去了，
+        # 必须计入 dropped，不能既不写库也不记账。
+        if self._pending:
+            self.stats.dropped += len(self._pending)
+            self._pending.clear()
+        self._halt_reason = reason or f"连续 {n} 次写入失败（{error_type}）"
         self.stats.halted = True
         self.stats.halt_reason = self._halt_reason
         try:
             path = recovery.write_mark(
                 self.cfg,
-                failures=self._fail_streak,
+                failures=n,
                 error_type=error_type,
                 ts_ms=now_ms,
             )
             # 日志会脱敏路径，只报文件名；完整路径由 CLI / doctor 打印。
-            log.error("存储连续失败 %d 次，采集停止；标记：%s",
-                      self._fail_streak, path.name)
+            log.error("存储连续失败 %d 次，采集停止；标记：%s", n, path.name)
         except OSError as exc:
             log.error("存储连续失败 %d 次，采集停止；停机标记也写不进去：%s",
-                      self._fail_streak, type(exc).__name__)
+                      n, type(exc).__name__)
         try:
             self.store.ledger("collector_halted", self._halt_reason)
         except Exception:
@@ -223,7 +337,10 @@ class Collector:
             self.stats.halt_reason = self._halt_reason
             return self.stats
         # 新的一轮从"立刻允许重试"开始；跨 run 保留旧退避没有意义。
+        # _pending 不清：那是上一轮 BUSY 没写进去的事件，这一轮要补写。
         self._fail_streak = 0
+        self._busy_streak = 0
+        self._busy_waiting = False
         self._retry_at_ms = 0
         self._due.clear()
         self._last_purge = self.stats.started_at
@@ -279,7 +396,13 @@ class Collector:
             except Exception as exc:
                 # 收尾账本失败不能盖掉真正的异常（磁盘满时 _flush 已经报过警）
                 log.warning("收尾账本写入失败：%s", type(exc).__name__)
-        if not self._halted and self.stats.store_errors == 0 and self.stats.ticks:
+        if (
+            not self._halted
+            # BUSY 只说明别人在写，数据最终写进去了，不算失败；只有非 BUSY
+            # 的存储错误才阻止清除旧标记。
+            and self.stats.store_errors == self.stats.busy_errors
+            and self.stats.ticks
+        ):
             # 这一轮是干净的：上一次运行留下的失败标记可以撤了。
             recovery.clear_mark(self.cfg)
         return self.stats

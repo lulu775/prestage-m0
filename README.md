@@ -1,14 +1,16 @@
 # 预置层 · M0
 
 > 一个只做准备、不做决定、不打扰的系统级中间层。
-> **当前是 M0：只采集、只评估，不做任何准备动作。**（实现版本 v0.3.1）
+> **当前是 M0：只采集、只评估，不做任何准备动作。**（实现版本 v0.3.2）
 
 设计文档：[设计文档-v0.1.md](设计文档-v0.1.md)
-本目录是它的第一版实现，目标是回答一个问题：
+分析口径：[analysis-spec.md](analysis-spec.md)
+本目录是它的第一版实现，目标是回答两个问题：
 
-> **top-10 工作集命中率到底是多少？**
+> **top-10 工作集命中率到底是多少？**（`replay`）
+> **人坐下来之后，找东西的时间到底有多长？**（`metrics`）
 
-不到 30%，整个方向就该停。所以 M0 里没有执行层、没有 UI、没有"AI 助手"，
+任何一个不到线，整个方向就该停。所以 M0 里没有执行层、没有 UI、没有"AI 助手"，
 只有采集器 + 离线评估 + 一套安全测试。
 
 ---
@@ -33,13 +35,17 @@ $env:PYTHONPATH = (Get-Location).Path
 # 4. 离线回放：算 recall@k / precision@k / 新颖率
 & $py -m prestage replay
 
-# 5. 人话报告（未闭合循环 + 账本）
+# 5. 主指标：time_to_first_file_open + 95% CI + 决策门（M0 的真正产出）
+& $py -m prestage metrics
+#    机器可读：& $py -m prestage metrics --json
+
+# 6. 人话报告（未闭合循环 + 账本）
 & $py -m prestage report
 
-# 6. 长跑验证：用合成时钟把 2 万 tick 压进半分钟
+# 7. 长跑验证：用合成时钟把 2 万 tick 压进半分钟
 & $py -m prestage soak --ticks 20000
 
-# 7. 按 TTL 清除；或彻底清空
+# 8. 按 TTL 清除；或彻底清空
 & $py -m prestage purge
 & $py -m prestage wipe
 ```
@@ -48,13 +54,17 @@ $env:PYTHONPATH = (Get-Location).Path
 载荷用 DPAPI 加密：**跨用户、跨机器拿到的只是密文；以你身份运行的进程可以解密**。
 目录与文件的 ACL 只给当前用户——它防的是其他用户，不防同用户代码。
 
+> **跑实验数据时**：加 `--recent-files-poll-s 1.0`（默认 5.0 会把主指标中位数
+> 抬高约 2.5s，在 10s 决策门上是 25% 的偏差）。口径见 [analysis-spec.md](analysis-spec.md)。
+
 ### 跑测试
 
 ```powershell
 .\run_tests.ps1
 ```
 
-当前 111 个用例全部通过（v0.3.1）。`soak` 只验证链路与资源曲线，不证明预测结论。
+当前 132 个用例全部通过（v0.3.2）。`soak` 只验证链路与资源曲线，不证明预测结论；
+`metrics` 的测试用合成数据，只验证口径，不证明任何现实数字。
 
 ---
 
@@ -63,13 +73,17 @@ $env:PYTHONPATH = (Get-Location).Path
 因为准备动作一旦写出来，人就会开始为它找理由。
 而这个项目最可能的死法不是"做不出来"，是**做了半年才发现命中率不够**。
 
-所以第一版故意只做最便宜的那一步：
+所以第一版故意只做最便宜的那两步：
 
 ```
-采集 → 切分 → 检索 → 算 recall@10 → 通过/不通过
+采集 → 切分 → 检索 → recall@10        （猜得到吗）
+                 └→ 主指标 + 决策门     （值得猜吗）
 ```
 
-`replay` 的退出码就是结论：`0` 通过，`3` 未通过。可以接进 CI。
+`replay` 的退出码就是第一个结论：`0` 通过，`3` 未通过，可以接进 CI。
+`metrics` 的第二个结论在 `verdict.code` 里：`stop` / `candidates` / `m1` / `insufficient`；
+它不返回非零，因为"数据不足"不是失败，是"还没到能下结论的时候"。
+两扇门都过，才允许写执行层。
 
 ---
 
@@ -91,14 +105,16 @@ prestage/
   episode.py     episode 切分 + 情境指纹
   openloops.py   未闭合的循环（冷启动靠它）
   predict.py     检索式预测（kNN + 核加权投票）
-  replay.py      离线评估
+  replay.py      离线评估（recall@k / 新颖率）
+  metrics.py     主指标 time_to_first_file_open（CI + 覆盖率 + 决策门）
   doctor.py      自检
   netguard.py    出网守卫
   cli.py         命令行
 
 tools/make_synthetic.py   合成数据（只验证链路，不证明结论）
 tools/smoke_netguard.py   出网守卫冒烟
-tests/                    111 个用例（35 核心 / 58 安全 / 10 lnk / 4 端到端 / 4 长跑）
+analysis-spec.md          分析口径定稿（先看它，再碰真实数据）
+tests/                    132 个用例（37 核心 / 66 安全 / 10 lnk / 4 端到端 / 4 长跑 / 11 主指标）
 ```
 
 ---
@@ -158,7 +174,9 @@ tests/                    111 个用例（35 核心 / 58 安全 / 10 lnk / 4 端
 | 项 | 证据 |
 |---|---|
 | 单探针异常不杀采集器 | `test_sensor_exception_does_not_kill_collector` |
-| 存储失败 1s→60s 退避，5 次停机，%TEMP% 标记，doctor 可报 | `test_store_failure_backs_off_then_halts`、`test_doctor_reports_previous_storage_failure` |
+| 普通存储失败 1s→60s 退避，5 次停机，%TEMP% 标记，doctor 可报 | `test_store_failure_backs_off_then_halts`、`test_doctor_reports_previous_storage_failure` |
+| BUSY/LOCKED 不停机、批次补写；READONLY/FULL 首次即停 | `test_busy_is_not_counted_as_failure_and_keeps_batch`、`test_busy_batch_is_written_after_lock_released`、`test_readonly_halts_immediately`、`test_disk_full_halts_immediately`、`test_real_sqlite_busy_is_recovered` |
+| 数据提交成功后账本写失败不影响返回值（缺陷 A） | `test_ledger_failure_does_not_fail_committed_write`、`test_throttle_ledger_failure_is_not_a_store_failure` |
 | 干净运行清除旧失败标记 | `test_clean_run_clears_stale_failure_mark` |
 | 单拍队列上限 4096；日上限/载荷上限 | `test_single_tick_batch_is_bounded`、`test_daily_cap_enforced` |
 | 看门狗超时停用 | `test_guarded_call_times_out_and_disables` |
@@ -191,7 +209,7 @@ tests/                    111 个用例（35 核心 / 58 安全 / 10 lnk / 4 端
 | 没有文件关闭信号 | "未闭合循环"只能靠时间衰减近似 | M1（ETW FileIO 抽样）|
 | 没有应用内文档识别 | 只知道你在 VS Code，不知道在哪个文件 | M1（UI Automation，谨慎）|
 | 没有跨设备 | 手机上的未读消息接不进来 | v2 |
-| 没有执行层 | 这是特性，不是缺陷 | 等 recall@10 ≥ 30% |
+| 没有执行层 | 这是特性，不是缺陷 | 等 `metrics` 与 `recall@10` 两个检查点都过 |
 | 库体积线性增长 | 5000 条/天 × 7 天 ≈ 16MB（实测 459 B/条） | 可接受；要优化就加 zstd |
 | 非 NTFS 卷 | ACL 加固会失败，需要 `--no-acl` | 已知即可 |
 | 同用户恶意代码 | DPAPI 与 ACL 都以进程身份为前提，木马/注入可绕过 | **非目标**（NONGOAL-01） |
@@ -200,7 +218,8 @@ tests/                    111 个用例（35 核心 / 58 安全 / 10 lnk / 4 端
 | 单拍截断无优先级 | 洪峰时低频关键事件（lock/network）可能先被挤掉 | M1（按类型保底） |
 | lock 事件不进入 episode | 会话结束时间最多低估一个 `idle_gap` | M1（独立 session 边界表） |
 | replay 的 pool 均值混入 0 | 空预测与"池子未命中"无法区分 | M1（改报"无候选 episode 占比"） |
-| 没有"探索/使用"时长统计 | 省时的上界还没量化 | 下一步：按 episode 切探索段，先算上界 |
+| 主指标只覆盖有 `file_open` 的长会话 | 深度专注 / 继续工作会被单列，不能外推到全体 | 口径限制（`analysis-spec.md` §4/§10），M1 接文件关闭信号后再扩 |
+| coverage 依赖账本配对 | 强杀 / 清账本会让覆盖率偏低 | 偏低只会让结论更保守；不修 |
 
 **已解决**：完整路径（`lnk.py` 手写 MS-SHLLINK 解析，本机 393 个快捷方式里
 解析出 122 个真实路径）、长跑泄漏（`soak`）、ACL（`acl.py`）、
@@ -208,17 +227,23 @@ tests/                    111 个用例（35 核心 / 58 安全 / 10 lnk / 4 端
 每日上限跨重启失效、UDP 出网旁路。
 **存储故障不再静默**：连续失败按 1s→60s 退避，5 次后停机、在 `%TEMP%`
 留标记，`run` 返回非零，`doctor` 报"上次运行 N 次写入失败"。
+**BUSY 不再误杀采集器**：按 SQLite 错误码分流——BUSY/LOCKED 只退避、批次留在
+内存里补写，READONLY/FULL 第一次就停；提交后的账本失败不再往回污染统计。
 
 ---
 
 ## 下一步
 
-1. **跑两周真数据**，然后看 `replay`。
-2. 先算"探索时长"上界：一个 episode 里，"打开又关 / 连续切换 / 翻最近文档"
-   的总时长，就是准备得完美最多能省掉的部分。中位数只有个位数秒的话，
-   recall 再高也不值得做执行层。
-3. `recall@10 ≥ 30%` → 进 M1：接上文件关闭信号，然后写 L0 预取。
-4. `< 30%` → 先分析是"特征不够"还是"行为本来就不可预测"（看 `新颖率`）。
+1. **先读 `analysis-spec.md`，再碰真实数据。** 口径已定稿；看到数字之后不许改口径。
+   跑之前先过 `tests/test_metrics.py`（含"40 分钟单应用零切换"用例）。
+2. **pilot（30 分钟）**：正常跑 + 只读注入 + BUSY 注入 + kill 重启 + cap 投影。
+   BUSY 那条现在有 `test_real_sqlite_busy_is_recovered` 兜底，但仍要在目标机器上
+   拿真锁跑一遍。
+3. **跑三天**（任务计划，用户级，不要管理员）→ `analyze` → `metrics` + `replay`。
+   实验期把 `recent_files_poll_s` 设成 1.0（默认 5.0 会抬高约 2.5s）。
+4. **两个检查点**：`metrics` 的判定不是 `stop`，且 `replay` 退出码为 0 → 进 M1：
+   接上文件关闭信号，然后写 L0 预取。
+5. 任一不过 → 先分析是"特征不够"还是"行为本来就不可预测"（看新颖率）。
    新颖率 > 50% 的话，不是模型的问题，是这条路本身不成立。
 
 ---

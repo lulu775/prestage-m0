@@ -54,17 +54,20 @@
 | ID | 断言 | 证据 |
 |---|---|---|
 | REL-01 | 单探针异常不会杀死采集器 | `test_sensor_exception_does_not_kill_collector` |
-| REL-02 | 存储失败按 1s→60s 退避；连续 5 次失败停机；%TEMP% 留标记；doctor 可报 | `test_store_failure_backs_off_then_halts`、`test_doctor_reports_previous_storage_failure`、`test_cmd_run_returns_nonzero_when_halted` |
-| REL-03 | 干净结束的采集清除上一次失败标记 | `test_clean_run_clears_stale_failure_mark` |
+| REL-02 | 普通存储故障按 1s→60s 退避；连续 5 次失败停机；%TEMP% 留标记；doctor 可报 | `test_store_failure_backs_off_then_halts`、`test_doctor_reports_previous_storage_failure`、`test_cmd_run_returns_nonzero_when_halted` |
+| REL-03 | 干净结束的采集清除上一次失败标记（只有 BUSY 重试也算干净） | `test_clean_run_clears_stale_failure_mark`、`test_busy_only_run_clears_stale_failure_mark` |
 | REL-04 | 单拍事件总量硬上限 4096；单日条数 / 单条载荷上限 | `test_single_tick_batch_is_bounded`、`test_daily_cap_enforced`、`test_oversized_payload_dropped`、`test_cap_survives_reopen`、`test_cap_survives_purge`、`test_cap_resets_after_wipe` |
 | REL-05 | 单探针看门狗：超时丢弃、连续超时停用 | `test_guarded_call_times_out_and_disables` |
 | REL-06 | 长跑资源曲线（句柄 / 工作集 / 线程 / 库体积） | `test_no_structural_leak_over_1500_ticks`、`test_purge_keeps_db_bounded` |
 | REL-07 | 锁屏判定双信号 + 2 次迟滞 | `test_session_hysteresis_ignores_single_blip`、`test_desktop_state_signals` |
 | REL-08 | 默认 logger 不向宿主 stderr 输出（NullHandler） | `test_default_logger_has_null_handler` |
 | REL-09 | schema 版本不匹配时拒绝启动（临时策略；M1 改为归档旧库） | `test_future_schema_is_refused` |
+| REL-10 | BUSY / LOCKED 不计入停机、批次保留补写；READONLY / FULL 首次即停 | `test_busy_is_not_counted_as_failure_and_keeps_batch`、`test_busy_batch_is_written_after_lock_released`、`test_locked_is_treated_like_busy`、`test_readonly_halts_immediately`、`test_disk_full_halts_immediately`、`test_real_sqlite_busy_is_recovered` |
+| REL-11 | 数据提交成功后账本写失败不影响返回值与统计（缺陷 A） | `test_ledger_failure_does_not_fail_committed_write`、`test_throttle_ledger_failure_is_not_a_store_failure` |
 
 ## 审计备注
 
 - 给审计者：代码 + 本表 + README 的威胁模型，不要给 CHANGELOG。CHANGELOG 是说服材料，不是证据。
 - 时间盒：半天。动作只有一句："这一行的证据在哪？"找不到就标记，不展开新审计。
-- 版本：v0.3.1。本轮只实现 REL-02/03/08；schema 归档（REL-09 的替代方案）仍 parked。
+- 版本：v0.3.2。本轮只实现 REL-10/11（交接文档的缺陷 A/B）；schema 归档（REL-09 的替代方案）仍 parked。
+  下一轮审计如果还要做，只审 REL-10 的错误码分流：BUSY 不计数、FATAL 立即停、批次补写这三条各有测试。

@@ -22,10 +22,13 @@ from typing import Iterable, Iterator
 from .config import Config, HARD_CAPS
 from .crypto import Vault
 from .errors import SecurityViolation, Win32Unavailable
+from .logsafe import get as _get_logger
 from .sanitize import display_label, hash_text, resource_key
 from . import acl
 
 SCHEMA_VERSION = 1
+
+log = _get_logger("store")
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta(
@@ -333,7 +336,10 @@ class Store:
             for day, n in planned.items():
                 self._day_counts[day] = self._day_counts.get(day, 0) + n
         if dropped:
-            self.ledger(
+            # 账本写失败不能反过来把**已经提交成功**的这批写入判成失败：
+            # 那会让采集器少记 stats.events、误加 fail_streak，最后把健康的
+            # 采集器一路推到停机。数据已经落盘，账本只是尽力而为。
+            self.ledger_quietly(
                 "throttled",
                 f"丢弃 {dropped} 条事件（当日上限 {cap} 或单条超长）",
                 ts=_now_ms(),
@@ -446,10 +452,39 @@ class Store:
         )
         db.commit()
 
+    def ledger_quietly(
+        self, action: str, detail: str, ts: int | None = None
+    ) -> bool:
+        """尽最大努力写一条账本；失败只记日志，不影响调用方已完成的工作。
+
+        用在"数据已经提交成功，账本只是附加凭据"的位置（限流记录、purge 记录）。
+        这里如果让异常冒出去，一次**成功的写入**会被一次账本写入失败判成失败：
+        采集器少记一整批 stats.events，还会误加失败计数。数据比账本重要。
+        """
+        try:
+            self.ledger(action, detail, ts=ts)
+            return True
+        except Exception as exc:
+            # 只记类型名：异常消息里可能带数据库路径。
+            log.debug("账本写入失败（%s），已忽略", type(exc).__name__)
+            try:
+                self._require().rollback()
+            except Exception:
+                pass
+            return False
+
     def ledger_rows(self, limit: int = 200) -> list[sqlite3.Row]:
         return list(
             self._require()
             .execute("SELECT ts,action,detail FROM ledger ORDER BY id DESC LIMIT ?", (limit,))
+            .fetchall()
+        )
+
+    def ledger_all(self) -> list[sqlite3.Row]:
+        """全部账本，按写入顺序（老 → 新）。覆盖率要靠它拼出采集运行区间。"""
+        return list(
+            self._require()
+            .execute("SELECT ts,action,detail FROM ledger ORDER BY id ASC")
             .fetchall()
         )
 
@@ -489,8 +524,8 @@ class Store:
         except sqlite3.Error:
             pass
         if ev_deleted:
-            self.ledger("purged", f"删除 {ev_deleted} 条过期原始事件")
-            db.commit()
+            # 删除已经提交；账本写不进去不能再让 purge() 报失败。
+            self.ledger_quietly("purged", f"删除 {ev_deleted} 条过期原始事件")
         return {"events_deleted": ev_deleted, "episodes_deleted": len(old_eps)}
 
     def wipe(self) -> None:
