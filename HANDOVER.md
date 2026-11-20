@@ -32,7 +32,8 @@ M0 的全部目的，是回答一个问题——
 | 安全边界 | ✅ 按三桶定稿（`promises.md`） |
 | 分析口径 | ✅ **已落成 `analysis-spec.md`**，实现与测试同步 |
 | 存储故障 | ✅ 缺陷 A/B 已修：BUSY 不再误停机，批次会补写 |
-| **真实数据** | ❌ **0 天**（只跑了 2 分钟链路 pilot：120 tick / 9 事件 / exit 0） |
+| 开机自启 | ✅ 本机已装用户级任务计划 `PreStage M0`（登录后 30s，隐藏窗口，普通权限） |
+| **真实数据** | ❌ **0 天**（pilot 2 分钟；自启已装，采集器刚开始跑） |
 | 执行层（L0/L1） | ❌ 按设计，**在数据出来之前不许写** |
 
 ---
@@ -49,7 +50,7 @@ M0 的全部目的，是回答一个问题——
 ├── 设计文档-v0.1.md             ← 设计与论证（第 20 节是一页纸总结）
 ├── prestage\                   ← 21 个模块 + `__init__` / `__main__`
 ├── tests\                      ← 132 个用例（含 `test_metrics.py`）
-└── tools\                      ← 合成数据、出网冒烟
+└── tools\                      ← 合成数据、出网冒烟、开机自启启动器/安装脚本
 ```
 
 **git 历史**（每个提交对应一次实质变更）：
@@ -85,6 +86,27 @@ $env:PYTHONPATH = "<项目根>"
 ```powershell
 & $py -m prestage --recent-files-poll-s 1.0 run --minutes 30
 ```
+
+### 本机已装的开机自启
+
+任务计划 `PreStage M0`：当前用户登录 30 秒后，以隐藏窗口启动采集器；普通权限，
+`IgnoreNew` 防重复。采集器崩溃时启动器自己重试（最多 3 次，60s 间隔；
+Task Scheduler 的 `RestartOnFailure` 在本机实测不生效，所以不依赖它）。链路：
+`任务计划 → wscript.exe → tools\start_prestage.vbs → tools\start_prestage.cmd → python -m prestage --recent-files-poll-s 1.0 run`。
+
+```powershell
+# 立即跑 / 移除（安装命令见 README 或 install_autostart.ps1）
+powershell -ExecutionPolicy Bypass -File .\tools\install_autostart.ps1 -Start
+powershell -ExecutionPolicy Bypass -File .\tools\install_autostart.ps1 -Remove
+Stop-ScheduledTask -TaskName 'PreStage M0'      # 只停当前实例
+```
+
+日志：`%LOCALAPPDATA%\PreStage\collector.log`。
+**手动 `run` 前先停任务**，否则会有两个采集器同时写库（BUSY 能兜住，但事件会重复）。
+
+本机另外一件事：**Ollama 的开机自启已关闭**（Startup 里的 `Ollama.lnk` 改名成
+`Ollama.lnk.disabled`，备份在 `E:\系统\备份\ollama-autostart-2026-11-20\Ollama.lnk`）。
+它当前仍在运行，只是下次登录不会再自动起来。
 
 数据在 `%LOCALAPPDATA%\PreStage\prestage.db`：单文件、DPAPI 加密、DACL 只给当前用户、7 天 TTL。
 跑测试：`.\run_tests.ps1`（或 `python -m unittest discover -s tests -t .`）。

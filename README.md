@@ -57,6 +57,27 @@ $env:PYTHONPATH = (Get-Location).Path
 > **跑实验数据时**：加 `--recent-files-poll-s 1.0`（默认 5.0 会把主指标中位数
 > 抬高约 2.5s，在 10s 决策门上是 25% 的偏差）。口径见 [analysis-spec.md](analysis-spec.md)。
 
+### 开机自启（用户级任务计划）
+
+本机已装任务计划 `PreStage M0`：当前用户登录 30 秒后，以隐藏窗口启动采集器。
+普通权限、不需要管理员；`IgnoreNew` 防止重复启动。采集器崩溃时由启动器自己重试
+（最多 3 次，60s 间隔）；正常结束、存储停机（exit 5）、Ctrl+C（130）不重试。
+
+```powershell
+# 安装 / 重装（换机器、或 Python 路径变了之后跑一次）
+powershell -ExecutionPolicy Bypass -File .\tools\install_autostart.ps1
+# 立即启动一次（不等下次登录）
+powershell -ExecutionPolicy Bypass -File .\tools\install_autostart.ps1 -Start
+# 移除
+powershell -ExecutionPolicy Bypass -File .\tools\install_autostart.ps1 -Remove
+```
+
+日志：`%LOCALAPPDATA%\PreStage\collector.log`。
+链路：`任务计划 → wscript.exe → start_prestage.vbs → start_prestage.cmd → python -m prestage --recent-files-poll-s 1.0 run`。
+
+**同一时间只跑一个采集器**：任务已经用 `IgnoreNew` 防重复；要手动 `run` 之前先停任务
+（`Stop-ScheduledTask -TaskName 'PreStage M0'`）。
+
 ### 跑测试
 
 ```powershell
@@ -113,6 +134,9 @@ prestage/
 
 tools/make_synthetic.py   合成数据（只验证链路，不证明结论）
 tools/smoke_netguard.py   出网守卫冒烟
+tools/install_autostart.ps1  登录自启（用户级任务计划，无管理员）
+tools/start_prestage.vbs     隐藏窗口启动器（任务计划调用它）
+tools/start_prestage.cmd     设 PYTHONPATH / 日志 / 实验轮询参数
 analysis-spec.md          分析口径定稿（先看它，再碰真实数据）
 tests/                    132 个用例（37 核心 / 66 安全 / 10 lnk / 4 端到端 / 4 长跑 / 11 主指标）
 ```

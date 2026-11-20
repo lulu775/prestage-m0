@@ -1,10 +1,10 @@
 预置层（Pre-Stage Layer） v0.3.2 —— 构建清单
 ========================================================
-构建时间   2026-11-20 18:44:56
+构建时间   2026-11-20 19:04:32
 版本       prestage 0.3.2
 运行环境   3.13.9 / Windows-11-10.0.26300-SP0
-文件数     40
-总行数     8675
+文件数     43
+总行数     8900
 
 测试
 --------------------------------------------------------
@@ -19,15 +19,15 @@ c43c44a 2026-11-09 v0.3.0 第二轮自审，19 处缺陷修复           84 → 
 4d8bb85 2026-11-09 v0.2   修掉 M0 交付时列出的五个短板        55 → 84 测试
 e4af820 2026-11-09 M0     采集层 + 离线回放 + 29 条安全测试
 
-本包在 v0.3.1 基础上修缺陷 A/B、加主指标 metrics 与 analysis-spec，
+本包在 v0.3.1 基础上修缺陷 A/B、加主指标 metrics、analysis-spec 与开机自启工具，
 不含 .git 元数据。
 
 文件清单（sha256 前 16 位）
 --------------------------------------------------------
 0ea4df1568ac5ed0        121     14行  .gitignore
 c1a190d479d8b0c9      10901    264行  analysis-spec.md
-2f2d2673e6d617a9      13932    232行  CHANGELOG.md
-cc2fc824816c1754      11249    232行  HANDOVER.md
+2e91d66e42be9d0d      14901    245行  CHANGELOG.md
+0ba63e767ece6c6a      12638    254行  HANDOVER.md
 dbb124529ffc2f36        336      9行  prestage\__init__.py
 935a1c1166b0c1ea         48      3行  prestage\__main__.py
 e7a846a5f387ceee      12447    315行  prestage\acl.py
@@ -52,7 +52,7 @@ f2e65473473bb530       7048    192行  prestage\soak.py
 544b403911048eee      24073    625行  prestage\store.py
 163b9f07e4dbf236      14725    424行  prestage\win32api.py
 fff95ed4a8e11b3a       7467     73行  promises.md
-13d1ce938a6e5f50      14276    254行  README.md
+4ce7756d626c341a      15644    278行  README.md
 4b6f64c6969bd8a6       1106     36行  run_tests.ps1
 e3b0c44298fc1c14          0      0行  tests\__init__.py
 d41c95dfcbd95ef0      19491    459行  tests\test_core.py
@@ -61,8 +61,11 @@ d41c95dfcbd95ef0      19491    459行  tests\test_core.py
 8355149d4f7cce76       3354     83行  tests\test_pipeline.py
 124576bf08714583      37983    958行  tests\test_security.py
 982bba0ac85c5d0f       2224     58行  tests\test_soak.py
+3589ff09b7a2f7a9       3606     93行  tools\install_autostart.ps1
 eaf8bce2448167e8       5068    153行  tools\make_synthetic.py
 20924745c3c1a55a       1544     58行  tools\smoke_netguard.py
+b667f641ac205b2f       1277     41行  tools\start_prestage.cmd
+030f67aa08bc8078       1246     32行  tools\start_prestage.vbs
 9f9f7855c9c6b5c8      37728    817行  设计文档-v0.1.md
 
 注意：不含 .git、__pycache__、数据库与 WAL 文件。

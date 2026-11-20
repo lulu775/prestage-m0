@@ -50,6 +50,19 @@
   它落进 `<30s` 单列，不会被误算成 40 分钟，也不会被并进分母；
   以及"两段采集"用例：kill 重启后 coverage 按两段分别计入。
 
+### 运维 / 部署
+
+- **开机自启** — `tools/install_autostart.ps1` 注册用户级任务计划 `PreStage M0`：
+  登录后 30s 以隐藏窗口启动 `tools/start_prestage.vbs` → `start_prestage.cmd` →
+  `python -m prestage --recent-files-poll-s 1.0 run`。普通权限（Limited）、
+  `IgnoreNew` 防重复、无执行时限；采集器崩溃时启动器自己重试（最多 3 次，
+  间隔 60s；exit 0/5/130 不重试）。**不依赖 Task Scheduler 的 `RestartOnFailure`**：
+  在本机实测，无论手动启动还是触发器启动，它都没有生效（`LastTaskResult=1`
+  也不会重启），所以重试放在启动器里，并已用"强杀采集器 → 60s 后自动拉起"验证。
+  日志写 `%LOCALAPPDATA%\PreStage\collector.log`。卸载用同一脚本 `-Remove`。
+  启动器 `start_prestage.cmd` 用 ASCII + CRLF：`cmd.exe` 会把 LF 换行的
+  UTF-8 中文注释当命令执行，这一点在真机上踩过。
+
 ### 明确没做（按交接文档 §8）
 
 - 不改 schema：跑数据前改 schema 会让所有现有库打不开。
