@@ -205,6 +205,28 @@ class TestCoverage(unittest.TestCase):
         finally:
             store.close()
 
+    def test_orphan_run_stops_at_last_event(self):
+        """强杀/关机没有 collector_stopped：不能把关机过夜算成运行。"""
+        h = 3600 * 1000
+        t = BASE
+        rows = [
+            {"action": "collector_started", "ts": t},
+            {"action": "collector_started", "ts": t + 13 * h},
+            {"action": "collector_stopped", "ts": t + 14 * h},
+            {"action": "collector_started", "ts": t + 15 * h},
+        ]
+        ev_ts = [t + 1_000, t + 5_000, t + 13 * h + 1_000, t + 15 * h + 2_000]
+        runs = metrics._run_intervals(rows, t + 16 * h, ev_ts)
+        # 第一段没有 stopped：只算到最后一次观测，13 小时关机不算
+        self.assertEqual(runs[0], (t, t + 5_000))
+        # 第二段有 stopped：以账本为准
+        self.assertEqual(runs[1], (t + 13 * h, t + 14 * h))
+        # 第三段是当前仍在跑的：算到最后一次事件
+        self.assertEqual(runs[2], (t + 15 * h, t + 15 * h + 2_000))
+
+        # 没有事件能证明跑过：宁可算 0，不要用下一次启动兜底
+        self.assertEqual(metrics._run_intervals(rows[:2], t + 16 * h, []), [])
+
     def test_no_ledger_means_unknown_coverage(self):
         t = BASE
         store = _mk_store(_sitting(t, 12, 60))

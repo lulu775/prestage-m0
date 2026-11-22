@@ -32,6 +32,7 @@ from . import (
     recovery,
     replay,
     soak,
+    stability,
 )
 from . import __version__
 from .collector import Collector
@@ -186,6 +187,21 @@ def cmd_metrics(args) -> int:
         store.close()
 
 
+def cmd_stability(args) -> int:
+    cfg, store = _open(args)
+    try:
+        res = stability.evaluate(
+            store, stable_s=args.stable_s, bootstrap_iters=args.bootstrap
+        )
+        if args.json:
+            print(json.dumps(res.as_dict(), ensure_ascii=False, indent=2))
+        else:
+            print(stability.format_report(res))
+        return 0
+    finally:
+        store.close()
+
+
 def cmd_report(args) -> int:
     cfg, store = _open(args)
     try:
@@ -316,6 +332,16 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--bootstrap", type=int, default=2_000,
                     help="bootstrap 重采样次数（0 = 关掉，退回点估计）")
     sp.set_defaults(func=cmd_metrics)
+
+    sp = sub.add_parser(
+        "stability", help="上下文稳定时间（代理指标，不依赖 file_open）"
+    )
+    sp.add_argument("--json", action="store_true")
+    sp.add_argument("--stable-s", type=float, default=60.0,
+                    help="连续停留多久算稳定（默认 60s）")
+    sp.add_argument("--bootstrap", type=int, default=2_000,
+                    help="bootstrap 重采样次数（0 = 关掉）")
+    sp.set_defaults(func=cmd_stability)
 
     sp = sub.add_parser("report", help="可读报告")
     sp.add_argument("--limit", type=int, default=12)

@@ -16,6 +16,7 @@ M0 的全部目的就是回答一个问题——人坐下来之后，找东西�
 
 from __future__ import annotations
 
+import bisect
 import math
 import random
 from dataclasses import dataclass, field
@@ -168,14 +169,27 @@ def _overlap_ms(a_start: int, a_end: int, b_start: int, b_end: int) -> int:
     return max(0, min(a_end, b_end) - max(a_start, b_start))
 
 
+def _last_event_before(event_ts: list[int], limit: int, floor: int) -> int:
+    """[floor, limit) 内最后一个事件时间；没有就返回 floor（算 0，不假装采到）。"""
+    idx = bisect.bisect_left(event_ts, limit) - 1
+    if idx >= 0 and event_ts[idx] >= floor:
+        return event_ts[idx]
+    return floor
+
+
 def _run_intervals(
-    ledger_rows: list, window_end_fallback: int
+    ledger_rows: list,
+    window_end_fallback: int,
+    event_ts: list[int] | None = None,
 ) -> list[tuple[int, int]]:
     """从账本里拼出采集器的运行区间。
 
-    正常是一对 collector_started / collector_stopped；进程被强杀时只有
-    started，用下一次 started 或窗口末尾兜底（宁可保守，不要假装采到了）。
+    正常是一对 collector_started / collector_stopped。进程被强杀（关机、注销、
+    taskkill）时只有 started，没有 stopped——这时**不能**把区间拉到下一次启动：
+    那会把关机/注销的整夜算成"在采集"，覆盖率直接虚高。只能算到这一轮最后
+    一次观测到的事件（heartbeat 每 10 分钟一条，最多低估 10 分钟）。
     """
+    event_ts = sorted(event_ts or [])
     intervals: list[tuple[int, int]] = []
     start: int | None = None
     for row in ledger_rows:
@@ -185,16 +199,18 @@ def _run_intervals(
             if start is None:
                 start = ts
             else:
-                # 上一次没有 stopped（崩溃）：区间到这次启动为止
-                if ts > start:
-                    intervals.append((start, ts))
+                # 上一轮没有 stopped（崩溃）：算到最后一次观测到的事件
+                end = _last_event_before(event_ts, ts, start)
+                if end > start:
+                    intervals.append((start, end))
                 start = ts
         elif action == "collector_stopped" and start is not None:
             if ts > start:
                 intervals.append((start, ts))
             start = None
     if start is not None:
-        end = max(start, window_end_fallback)
+        # +1ms 让"恰好发生在窗口末尾"的事件也算进来
+        end = _last_event_before(event_ts, window_end_fallback + 1, start)
         if end > start:
             intervals.append((start, end))
     return intervals
@@ -281,13 +297,15 @@ def evaluate(
         res.verdict = decide(0.0, 0.0, 0.0, 0)
 
     # ---- 覆盖率：墙钟 − 锁屏 − 进程未运行 --------------------------------
+    event_ts = [ev.ts for ev in events]
+    last_ep = int(episodes[-1]["ended_at"] or last_start)
+    last_event = event_ts[-1] if event_ts else 0
     runs = _run_intervals(
-        store.ledger_all(), int(episodes[-1]["ended_at"] or last_start)
+        store.ledger_all(), max(last_ep, last_event), event_ts
     )
     first_ep = int(episodes[0]["started_at"])
-    last_ep = int(episodes[-1]["ended_at"] or last_start)
     window_start = min([first_ep] + [s for s, _ in runs])
-    window_end = max([last_ep] + [e for _, e in runs])
+    window_end = max([last_ep, last_event] + [e for _, e in runs])
     if window_end > window_start:
         res.wall_s = (window_end - window_start) / 1000.0
         run_ms = sum(
