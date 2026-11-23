@@ -1,7 +1,7 @@
 # 预置层 · M0
 
 > 一个只做准备、不做决定、不打扰的系统级中间层。
-> **当前是 M0：只采集、只评估，不做任何准备动作。**（实现版本 v0.3.3）
+> **当前是 M0：只采集、只评估，不做任何准备动作。**（实现版本 v0.3.4）
 
 设计文档：[设计文档-v0.1.md](设计文档-v0.1.md)
 分析口径：[analysis-spec.md](analysis-spec.md)
@@ -10,8 +10,9 @@
 > **top-10 工作集命中率到底是多少？**（`replay`）
 > **人坐下来之后，找东西的时间到底有多长？**（`metrics`）
 
-如果主指标因为 `file_open` 采不到而无法计算，再用 `stability` 回答一个更粗的
-代理问题：**app 级有没有明显的上下文抖动？**
+如果主指标因为 `file_open` 采不到而无法计算，用 `stability`（episode 单位）和
+`coldstart`（每次 unlock 后 10 分钟，A 方案）回答更粗的代理问题：
+**app 级有没有明显的上下文抖动？**
 
 任何一个不到线，整个方向就该停。所以 M0 里没有执行层、没有 UI、没有"AI 助手"，
 只有采集器 + 离线评估 + 一套安全测试。
@@ -46,13 +47,17 @@ $env:PYTHONPATH = (Get-Location).Path
 & $py -m prestage stability
 #    换阈值：& $py -m prestage stability --stable-s 30
 
-# 7. 人话报告（未闭合循环 + 账本）
+# 7. 冷启动窗口：每次 unlock 后 10 分钟（A 方案）
+& $py -m prestage coldstart
+#    默认同时报 30s / 60s 两个阈值
+
+# 8. 人话报告（未闭合循环 + 账本）
 & $py -m prestage report
 
-# 8. 长跑验证：用合成时钟把 2 万 tick 压进半分钟
+# 9. 长跑验证：用合成时钟把 2 万 tick 压进半分钟
 & $py -m prestage soak --ticks 20000
 
-# 9. 按 TTL 清除；或彻底清空
+# 10. 按 TTL 清除；或彻底清空
 & $py -m prestage purge
 & $py -m prestage wipe
 ```
@@ -91,8 +96,8 @@ powershell -ExecutionPolicy Bypass -File .\tools\install_autostart.ps1 -Remove
 .\run_tests.ps1
 ```
 
-当前 139 个用例全部通过（v0.3.3）。`soak` 只验证链路与资源曲线，不证明预测结论；
-`metrics` / `stability` 的测试用合成数据，只验证口径，不证明任何现实数字。
+当前 147 个用例全部通过（v0.3.4）。`soak` 只验证链路与资源曲线，不证明预测结论；
+`metrics` / `stability` / `coldstart` 的测试用合成数据，只验证口径，不证明任何现实数字。
 
 ---
 
@@ -135,7 +140,8 @@ prestage/
   predict.py     检索式预测（kNN + 核加权投票）
   replay.py      离线评估（recall@k / 新颖率）
   metrics.py     主指标 time_to_first_file_open（CI + 覆盖率 + 决策门）
-  stability.py   代理指标：上下文稳定时间（app 级，不依赖 file_open）
+  stability.py   代理指标：上下文稳定时间（episode 单位，不依赖 file_open）
+  coldstart.py   冷启动窗口：每次 unlock 后 10 分钟（A 方案）
   doctor.py      自检
   netguard.py    出网守卫
   cli.py         命令行
@@ -146,7 +152,7 @@ tools/install_autostart.ps1  登录自启（用户级任务计划，无管理员
 tools/start_prestage.vbs     隐藏窗口启动器（任务计划调用它）
 tools/start_prestage.cmd     设 PYTHONPATH / 日志 / 实验轮询参数
 analysis-spec.md          分析口径定稿（先看它，再碰真实数据）
-tests/                    139 个用例（37 核心 / 66 安全 / 10 lnk / 4 端到端 / 4 长跑 / 12 主指标 / 6 稳定性）
+tests/                    147 个用例（37 核心 / 66 安全 / 10 lnk / 4 端到端 / 4 长跑 / 12 主指标 / 6 稳定性 / 8 冷启动）
 ```
 
 ---
@@ -253,6 +259,7 @@ tests/                    139 个用例（37 核心 / 66 安全 / 10 lnk / 4 端
 | 主指标只覆盖有 `file_open` 的长会话 | 深度专注 / 继续工作会被单列，不能外推到全体 | 口径限制（`analysis-spec.md` §4/§10），M1 接文件关闭信号后再扩 |
 | `file_open` 只来自 Windows Recent | 38.5 小时只有 1 条；IDE / 终端 / 浏览器不进这个信号 | **当前最硬的问题**：先换信号或换问题（HANDOVER §5） |
 | 代理指标是 app 级 | "稳定在 VS Code"不等于找到那个文件 | 只作方向判断（`analysis-spec.md` §12） |
+| coldstart 的窗口/去重是先验 | 10 分钟窗口、5 分钟去重都会影响样本数 | 参数可调，报告写死；只回答抖动（`analysis-spec.md` §13） |
 | coverage 依赖账本配对 | 强杀 / 清账本会让覆盖率偏低 | 强杀时算到本轮最后一次事件，最多低估 10 分钟，不虚高 |
 
 **已解决**：完整路径（`lnk.py` 手写 MS-SHLLINK 解析，本机 393 个快捷方式里
@@ -271,15 +278,17 @@ tests/                    139 个用例（37 核心 / 66 安全 / 10 lnk / 4 端
 ## 下一步
 
 1. **先读 `analysis-spec.md`，再碰真实数据。** 口径已定稿；看到数字之后不许改口径。
-   跑之前先过 `tests/test_metrics.py` 和 `tests/test_stability.py`。
-2. **先跑 `stability`**（`--stable-s 30` 和 `--stable-s 60` 各看一次）：
-   如果 app 级 10s 内就稳定，先别为 `file_open` 上 ETW；如果明显抖动，
-   再补文件级信号。
-3. **换信号**：VS Code / Chrome 的 recent list，或 ETW FileIO 抽样。
-   补上之后再跑三天（采集器已经在任务计划里跑）→ `analyze` → `metrics` + `replay`。
-4. **两个检查点**：`metrics` 的判定不是 `stop`，且 `replay` 退出码为 0 → 进 M1：
+   跑之前先过 `tests/test_metrics.py`、`tests/test_stability.py`、`tests/test_coldstart.py`。
+2. **先跑 `coldstart`**（默认同时报 30s / 60s）：一次 unlock 一个样本，不再受
+   "一天一个 14 小时 episode" 的影响。目前 6 个窗口，仍然 <10；每天跑一次，
+   攒到 10 个再下结论。
+3. **同时跑 `stability`**（episode 单位）做对照。如果 app 级 30s 内就稳定，
+   先别为 `file_open` 上 ETW；如果明显抖动，再补文件级信号。
+4. **换信号**：VS Code / Chrome 的 recent list，或 ETW FileIO 抽样。补上之后再跑
+   `metrics` + `replay`；采集器已经在任务计划里跑。
+5. **两个检查点**：`metrics` 的判定不是 `stop`，且 `replay` 退出码为 0 → 进 M1：
    接上文件关闭信号，然后写 L0 预取。
-5. 任一不过 → 先分析是"特征不够"还是"行为本来就不可预测"（看新颖率）。
+6. 任一不过 → 先分析是"特征不够"还是"行为本来就不可预测"（看新颖率）。
    新颖率 > 50% 的话，不是模型的问题，是这条路本身不成立。
 
 ---
@@ -287,4 +296,5 @@ tests/                    139 个用例（37 核心 / 66 安全 / 10 lnk / 4 端
 ## 一句话
 
 M0 的价值不是它做了什么，是它**能多便宜地告诉你这条路不通**。
-两周、零执行层代码、一个退出码。
+两周、零执行层代码、一个退出码——现在退出码是"数据不足"，
+而"数据不足"本身就是一条结论：先换测量，再谈执行层。

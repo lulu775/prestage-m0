@@ -23,6 +23,7 @@ import time
 from pathlib import Path
 
 from . import (
+    coldstart,
     doctor,
     episode,
     logsafe,
@@ -202,6 +203,38 @@ def cmd_stability(args) -> int:
         store.close()
 
 
+def cmd_coldstart(args) -> int:
+    cfg, store = _open(args)
+    try:
+        thresholds = args.stable_s or [30.0, 60.0]
+        results = {
+            s: coldstart.evaluate(
+                store,
+                stable_s=s,
+                window_s=args.window_min * 60,
+                min_gap_s=args.min_gap_min * 60,
+                bootstrap_iters=args.bootstrap,
+            )
+            for s in thresholds
+        }
+        if args.json:
+            print(json.dumps(
+                {
+                    "window_min": args.window_min,
+                    "min_gap_min": args.min_gap_min,
+                    "results": {str(k): v.as_dict() for k, v in results.items()},
+                },
+                ensure_ascii=False,
+                indent=2,
+            ))
+        else:
+            blocks = [coldstart.format_report(r) for r in results.values()]
+            print("\n\n".join(blocks))
+        return 0
+    finally:
+        store.close()
+
+
 def cmd_report(args) -> int:
     cfg, store = _open(args)
     try:
@@ -342,6 +375,20 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--bootstrap", type=int, default=2_000,
                     help="bootstrap 重采样次数（0 = 关掉）")
     sp.set_defaults(func=cmd_stability)
+
+    sp = sub.add_parser(
+        "coldstart", help="冷启动窗口：每次 unlock 后 N 分钟（A 方案）"
+    )
+    sp.add_argument("--json", action="store_true")
+    sp.add_argument("--window-min", type=float, default=10.0,
+                    help="每次 unlock 后看多久（默认 10 分钟）")
+    sp.add_argument("--min-gap-min", type=float, default=5.0,
+                    help="两次 unlock 少于这个间隔视为重复（默认 5 分钟）")
+    sp.add_argument("--stable-s", type=float, action="append", default=None,
+                    help="连续停留多久算稳定；可重复，默认 30 和 60")
+    sp.add_argument("--bootstrap", type=int, default=2_000,
+                    help="bootstrap 重采样次数（0 = 关掉）")
+    sp.set_defaults(func=cmd_coldstart)
 
     sp = sub.add_parser("report", help="可读报告")
     sp.add_argument("--limit", type=int, default=12)
