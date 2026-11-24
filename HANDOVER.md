@@ -121,7 +121,7 @@ Stop-ScheduledTask -TaskName 'PreStage M0'      # 只停当前实例
 **手动 `run` 前先停任务**，否则会有两个采集器同时写库（BUSY 能兜住，但事件会重复）。
 
 本机另外一件事：**Ollama 的开机自启已关闭**（Startup 里的 `Ollama.lnk` 改名成
-`Ollama.lnk.disabled`，备份在 `E:\系统\备份\ollama-autostart-2026-11-20\Ollama.lnk`）。
+`Ollama.lnk.disabled`，备份在 `<项目根>\backup\ollama-autostart-2026-11-20\Ollama.lnk`）。
 它当前仍在运行，只是下次登录不会再自动起来。
 
 数据在 `%LOCALAPPDATA%\PreStage\prestage.db`：单文件、DPAPI 加密、DACL 只给当前用户、7 天 TTL。
