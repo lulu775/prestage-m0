@@ -1,7 +1,7 @@
 # 预置层 · M0
 
 > 一个只做准备、不做决定、不打扰的系统级中间层。
-> **当前是 M0：只采集、只评估，不做任何准备动作。**（实现版本 v0.3.4）
+> **当前是 M0：只采集、只评估，不做任何准备动作。**（实现版本 v0.3.5）
 
 设计文档：[设计文档-v0.1.md](设计文档-v0.1.md)
 分析口径：[analysis-spec.md](analysis-spec.md)
@@ -13,6 +13,9 @@
 如果主指标因为 `file_open` 采不到而无法计算，用 `stability`（episode 单位）和
 `coldstart`（每次 unlock 后 10 分钟，A 方案）回答更粗的代理问题：
 **app 级有没有明显的上下文抖动？**
+
+启动预测单独看 `launches`：`process_start` 采到的是"启动了哪个程序"，
+不是"切到了哪个窗口"。
 
 任何一个不到线，整个方向就该停。所以 M0 里没有执行层、没有 UI、没有"AI 助手"，
 只有采集器 + 离线评估 + 一套安全测试。
@@ -51,13 +54,16 @@ $env:PYTHONPATH = (Get-Location).Path
 & $py -m prestage coldstart
 #    默认同时报 30s / 60s 两个阈值
 
-# 8. 人话报告（未闭合循环 + 账本）
+# 8. 启动预测：process_start 占比 + 解锁后 top-k
+& $py -m prestage launches
+
+# 9. 人话报告（未闭合循环 + 账本）
 & $py -m prestage report
 
-# 9. 长跑验证：用合成时钟把 2 万 tick 压进半分钟
+# 10. 长跑验证：用合成时钟把 2 万 tick 压进半分钟
 & $py -m prestage soak --ticks 20000
 
-# 10. 按 TTL 清除；或彻底清空
+# 11. 按 TTL 清除；或彻底清空
 & $py -m prestage purge
 & $py -m prestage wipe
 ```
@@ -96,7 +102,7 @@ powershell -ExecutionPolicy Bypass -File .\tools\install_autostart.ps1 -Remove
 .\run_tests.ps1
 ```
 
-当前 147 个用例全部通过（v0.3.4）。`soak` 只验证链路与资源曲线，不证明预测结论；
+当前 162 个用例全部通过（v0.3.5）。`soak` 只验证链路与资源曲线，不证明预测结论；
 `metrics` / `stability` / `coldstart` 的测试用合成数据，只验证口径，不证明任何现实数字。
 
 ---
@@ -132,7 +138,7 @@ prestage/
   store.py       SQLite：加密载荷、ACL、TTL、secure_delete、体量上限
   win32api.py    ★ 所有 ctypes 调用只在这里
   lnk.py         手写 MS-SHLLINK 解析（拿完整路径）
-  sensors.py     六个探针：前台 / 会话 / 空闲 / 网络 / 最近文件 / 剪贴板类型
+  sensors.py     七个探针：前台 / 会话 / 空闲 / 网络 / 最近文件 / 剪贴板类型 / 进程启动
   collector.py   采集循环（哑管道，带自动 purge）
   soak.py        长跑验证（句柄 / 内存 / 线程 / 库体积）
   episode.py     episode 切分 + 情境指纹
@@ -142,6 +148,7 @@ prestage/
   metrics.py     主指标 time_to_first_file_open（CI + 覆盖率 + 决策门）
   stability.py   代理指标：上下文稳定时间（episode 单位，不依赖 file_open）
   coldstart.py   冷启动窗口：每次 unlock 后 10 分钟（A 方案）
+  launches.py    启动预测：process_start 占比 + 解锁后 top-k
   doctor.py      自检
   netguard.py    出网守卫
   cli.py         命令行
@@ -152,7 +159,7 @@ tools/install_autostart.ps1  登录自启（用户级任务计划，无管理员
 tools/start_prestage.vbs     隐藏窗口启动器（任务计划调用它）
 tools/start_prestage.cmd     设 PYTHONPATH / 日志 / 实验轮询参数
 analysis-spec.md          分析口径定稿（先看它，再碰真实数据）
-tests/                    147 个用例（37 核心 / 66 安全 / 10 lnk / 4 端到端 / 4 长跑 / 12 主指标 / 6 稳定性 / 8 冷启动）
+tests/                    162 个用例（37 核心 / 66 安全 / 10 lnk / 4 端到端 / 4 长跑 / 12 主指标 / 6 稳定性 / 8 冷启动 / 6 进程 / 9 启动）
 ```
 
 ---
@@ -257,9 +264,10 @@ tests/                    147 个用例（37 核心 / 66 安全 / 10 lnk / 4 端
 | lock 事件不进入 episode | 会话结束时间最多低估一个 `idle_gap` | M1（独立 session 边界表） |
 | replay 的 pool 均值混入 0 | 空预测与"池子未命中"无法区分 | M1（改报"无候选 episode 占比"） |
 | 主指标只覆盖有 `file_open` 的长会话 | 深度专注 / 继续工作会被单列，不能外推到全体 | 口径限制（`analysis-spec.md` §4/§10），M1 接文件关闭信号后再扩 |
-| `file_open` 只来自 Windows Recent | 38.5 小时只有 1 条；IDE / 终端 / 浏览器不进这个信号 | **当前最硬的问题**：先换信号或换问题（HANDOVER §5） |
+| `file_open` 只来自 Windows Recent | 62 小时只有 24 条，且多是 zip / 截图 / 文件夹；IDE / 终端不进这个信号 | **当前最硬的问题**：先换信号或换问题（HANDOVER §5） |
 | 代理指标是 app 级 | "稳定在 VS Code"不等于找到那个文件 | 只作方向判断（`analysis-spec.md` §12） |
 | coldstart 的窗口/去重是先验 | 10 分钟窗口、5 分钟去重都会影响样本数 | 参数可调，报告写死；只回答抖动（`analysis-spec.md` §13） |
+| 启动预测只认 shell 启动 | 终端 / 启动器拉起的 GUI 应用会漏；UWP 父进程不可靠 | 保守定义，宁可漏（`analysis-spec.md` §15） |
 | coverage 依赖账本配对 | 强杀 / 清账本会让覆盖率偏低 | 强杀时算到本轮最后一次事件，最多低估 10 分钟，不虚高 |
 
 **已解决**：完整路径（`lnk.py` 手写 MS-SHLLINK 解析，本机 393 个快捷方式里
@@ -278,17 +286,19 @@ tests/                    147 个用例（37 核心 / 66 安全 / 10 lnk / 4 端
 ## 下一步
 
 1. **先读 `analysis-spec.md`，再碰真实数据。** 口径已定稿；看到数字之后不许改口径。
-   跑之前先过 `tests/test_metrics.py`、`tests/test_stability.py`、`tests/test_coldstart.py`。
-2. **先跑 `coldstart`**（默认同时报 30s / 60s）：一次 unlock 一个样本，不再受
-   "一天一个 14 小时 episode" 的影响。目前 6 个窗口，仍然 <10；每天跑一次，
-   攒到 10 个再下结论。
-3. **同时跑 `stability`**（episode 单位）做对照。如果 app 级 30s 内就稳定，
+   跑之前先过 `tests/test_metrics.py`、`test_stability.py`、`test_coldstart.py`、
+   `test_processes.py`、`test_launches.py`。
+2. **`coldstart` 已经有 14 个窗口（13 个有前台）**：30s 中位数 11.1s / 2 切，
+   60s 75s / 5 切。样本刚过 10，先看方向；再攒几个正常日收窄 CI。
+3. **`launches` 等 3–5 天**：先看用户主动启动占比、解锁后 top-3、启动→前台延迟。
+   如果 top-3 赢不过"最常启动 / 上次 app"基线，就不写预测器。
+4. **`stability`**（episode 单位）做对照。如果 app 级 30s 内就稳定，
    先别为 `file_open` 上 ETW；如果明显抖动，再补文件级信号。
-4. **换信号**：VS Code / Chrome 的 recent list，或 ETW FileIO 抽样。补上之后再跑
+5. **换信号**：VS Code / Chrome 的 recent list，或 ETW FileIO 抽样。补上之后再跑
    `metrics` + `replay`；采集器已经在任务计划里跑。
-5. **两个检查点**：`metrics` 的判定不是 `stop`，且 `replay` 退出码为 0 → 进 M1：
+6. **两个检查点**：`metrics` 的判定不是 `stop`，且 `replay` 退出码为 0 → 进 M1：
    接上文件关闭信号，然后写 L0 预取。
-6. 任一不过 → 先分析是"特征不够"还是"行为本来就不可预测"（看新颖率）。
+7. 任一不过 → 先分析是"特征不够"还是"行为本来就不可预测"（看新颖率）。
    新颖率 > 50% 的话，不是模型的问题，是这条路本身不成立。
 
 ---

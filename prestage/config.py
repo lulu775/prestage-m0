@@ -83,6 +83,7 @@ class Config:
     harden_acl: bool = True             # 数据目录改成"仅当前用户"
     enable_clipboard: bool = True       # 只记"类型"，永不读内容
     enable_recent_files: bool = True
+    enable_processes: bool = True       # 只记 exe 名，不读命令行
     excluded_paths: tuple[str, ...] = _DEFAULT_EXCLUDES
 
     # ---- 行为 ----

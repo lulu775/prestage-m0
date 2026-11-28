@@ -26,12 +26,31 @@ TOKEN_QUERY = 0x0008
 TOKEN_ELEVATION = 20
 ERROR_ACCESS_DENIED = 5
 ERROR_INSUFFICIENT_BUFFER = 122
+TH32CS_SNAPPROCESS = 0x00000002
 
 class LASTINPUTINFO(ctypes.Structure):
     _fields_ = [("cbSize", wintypes.UINT), ("dwTime", wintypes.DWORD)]
 
 
+class PROCESSENTRY32W(ctypes.Structure):
+    _fields_ = [
+        ("dwSize", wintypes.DWORD),
+        ("cntUsage", wintypes.DWORD),
+        ("th32ProcessID", wintypes.DWORD),
+        ("th32DefaultHeapID", ctypes.c_size_t),
+        ("th32ModuleID", wintypes.DWORD),
+        ("cntThreads", wintypes.DWORD),
+        ("th32ParentProcessID", wintypes.DWORD),
+        ("pcPriClassBase", ctypes.c_long),
+        ("dwFlags", wintypes.DWORD),
+        ("szExeFile", wintypes.WCHAR * 260),
+    ]
+
+
 if IS_WINDOWS:  # pragma: no branch
+    _WNDENUMPROC = ctypes.WINFUNCTYPE(
+        wintypes.BOOL, wintypes.HWND, wintypes.LPARAM
+    )
     _user32 = ctypes.WinDLL("user32", use_last_error=True)
     _kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
     _advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
@@ -46,6 +65,20 @@ if IS_WINDOWS:  # pragma: no branch
     _user32.GetWindowThreadProcessId.argtypes = [
         wintypes.HWND, ctypes.POINTER(wintypes.DWORD)
     ]
+    _kernel32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+    _kernel32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+    _kernel32.Process32FirstW.argtypes = [
+        wintypes.HANDLE, ctypes.POINTER(PROCESSENTRY32W)
+    ]
+    _kernel32.Process32FirstW.restype = wintypes.BOOL
+    _kernel32.Process32NextW.argtypes = [
+        wintypes.HANDLE, ctypes.POINTER(PROCESSENTRY32W)
+    ]
+    _kernel32.Process32NextW.restype = wintypes.BOOL
+    _user32.IsWindowVisible.argtypes = [wintypes.HWND]
+    _user32.IsWindowVisible.restype = wintypes.BOOL
+    _user32.EnumWindows.argtypes = [_WNDENUMPROC, wintypes.LPARAM]
+    _user32.EnumWindows.restype = wintypes.BOOL
     _user32.GetClipboardSequenceNumber.restype = wintypes.DWORD
     _user32.OpenInputDesktop.restype = wintypes.HANDLE
     _user32.OpenInputDesktop.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
@@ -134,6 +167,66 @@ def foreground_process() -> tuple[int, str] | None:
         return (pid.value, path)
     except Exception:
         return None
+
+
+def list_processes() -> list[dict]:
+    """当前进程快照：pid / ppid / exe 名。
+
+    只做枚举，不打开进程、不读命令行。用来做 PID 差分，发现"新启动的进程"。
+    """
+    if not IS_WINDOWS:
+        return []
+    snap = _kernel32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
+    if not snap or snap == ctypes.c_void_p(-1).value:
+        return []
+    entry = PROCESSENTRY32W()
+    entry.dwSize = ctypes.sizeof(PROCESSENTRY32W)
+    out: list[dict] = []
+    try:
+        ok = _kernel32.Process32FirstW(snap, ctypes.byref(entry))
+        while ok:
+            out.append(
+                {
+                    "pid": int(entry.th32ProcessID),
+                    "ppid": int(entry.th32ParentProcessID),
+                    "name": entry.szExeFile or "",
+                }
+            )
+            ok = _kernel32.Process32NextW(snap, ctypes.byref(entry))
+    except Exception:
+        return out
+    finally:
+        _kernel32.CloseHandle(snap)
+    return out
+
+
+def visible_process_ids() -> set[int]:
+    """有可见顶层窗口的进程 PID。
+
+    用来把"用户看得到的启动"和后台服务/更新器/渲染子进程分开。
+    拿不到就返回空集合，由调用方按"不可见"处理（不会误报成用户启动）。
+    """
+    if not IS_WINDOWS:
+        return set()
+    pids: set[int] = set()
+
+    @_WNDENUMPROC
+    def _cb(hwnd, _lparam):  # noqa: ANN001
+        try:
+            if _user32.IsWindowVisible(hwnd):
+                pid = wintypes.DWORD(0)
+                _user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+                if pid.value:
+                    pids.add(int(pid.value))
+        except Exception:
+            pass
+        return True
+
+    try:
+        _user32.EnumWindows(_cb, 0)
+    except Exception:
+        pass
+    return pids
 
 
 def foreground_title_digest(salt: bytes) -> str | None:

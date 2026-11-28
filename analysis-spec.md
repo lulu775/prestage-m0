@@ -1,6 +1,6 @@
 # 分析口径（analysis-spec）
 
-> 预置层 M0 · 版本 0.3.4 ｜ 2026-11-23
+> 预置层 M0 · 版本 0.3.5 ｜ 2026-11-28
 >
 > 这份文件的全部作用：**在跑真实数据之前，把"算什么、怎么算、什么不算、算完怎么判"钉死。**
 > 口径一旦写死，就不允许在看到数字之后改。实现见 `prestage/metrics.py`，测试见
@@ -357,10 +357,58 @@ python -m prestage metrics --json   # 机器可读
 
 ---
 
-## 14. 变更记录
+## 15. 启动预测（v0.3.5）
+
+§12 / §13 测的是"切到哪个 app"，不是"启动哪个程序"。`foreground` 是窗口切换；
+`process_start` 才是启动。这一节定义后者，以及"预测启动"先看哪三个数。
+
+### 传感器与字段
+
+- 1Hz 枚举进程（`CreateToolhelp32Snapshot`），PID 差分；首次 poll 只建基线，
+  不会把开机时已在跑的进程全报成"启动"。
+- 事件 payload：`app`（exe 名）、`parent`（父进程 exe）、`visible`（有可见顶层
+  窗口）、`foreground`（启动时前台）。
+- 系统壳 / 服务 / 更新器在采集层过滤；其余保留，分析层再判断。
+- 不打开进程、不读命令行、不读内存。
+
+### "用户主动启动"的定义
+
+同时满足：
+
+1. 父进程 ∈ `{explorer.exe, searchhost.exe, startmenuexperiencehost.exe,
+   shellexperiencehost.exe}`（桌面 / 任务栏 / 开始菜单 / 搜索）；
+2. `visible` 或 `foreground`，或启动后 10 秒内同名 app 到前台。
+
+排除父进程为代理 / shell / 解释器 / 终端的启动
+（DeepSeek Harness、powershell、cmd、OpenConsole、WindowsTerminal、python）。
+加 `parent` 之前采到的事件单列 `legacy`，不计入。
+
+**这是保守定义**：从终端敲命令拉起的 GUI 应用会漏；宁可漏，也不拿代理自己的
+窗口充数。UWP 的父进程可能是 `svchost` / `ApplicationFrameHost`，同样按未知排除。
+
+### 三个数（先看这三个，再谈模型）
+
+1. **用户主动启动占比** = user_launches / 全部 process_start。
+2. **解锁后 5 分钟 top-1 / top-3**：实际第一个启动的 app 是否落在
+   "该 unlock 之前的历史启动频次 top-3"里；另报"上次 app"基线；recall@3。
+   历史严格用 `e.ts < unlock`，不允许偷看未来。
+3. **启动→前台中位延迟**：同名前台首个事件 − 启动时间，封顶 60s。
+   **这不是预热收益**；预热收益必须做 A/B（预取 vs 不预取），本模块不做。
+
+### 局限
+
+- 1Hz 快照会漏 <1s 的进程；GUI 应用通常不会。
+- 父进程不可靠（UWP / 进程复用）时按未知排除；从终端 / 启动器拉起的会漏。
+- 启动是低频事件；3–5 天的 top-k CI 会很宽，只能看方向。
+- 预测器还没写。先把这三个数做出来；赢不过基线就停。
+
+---
+
+## 16. 变更记录
 
 | 版本 | 日期 | 变更 |
 |---|---|---|
+| 0.3.5 | 2026-11-28 | 新增 §15 启动预测；`process_start` 探针 + `launches`；首批 62 条启动事件 |
 | 0.3.4 | 2026-11-23 | 新增 §13 冷启动窗口（A 方案）；`prestage coldstart`；6 个窗口的首批数字 |
 | 0.3.3 | 2026-11-22 | 新增 §12 代理指标；`prestage stability`；首批 4 个会话的真机数字 |
 | 0.3.2 | 2026-11-20 | 首版成文；与 `prestage/metrics.py` 同步 |

@@ -26,6 +26,7 @@ from . import (
     coldstart,
     doctor,
     episode,
+    launches,
     logsafe,
     metrics,
     netguard,
@@ -235,6 +236,23 @@ def cmd_coldstart(args) -> int:
         store.close()
 
 
+def cmd_launches(args) -> int:
+    cfg, store = _open(args)
+    try:
+        res = launches.evaluate(
+            store,
+            horizon_s=args.horizon_min * 60,
+            match_s=args.match_s,
+        )
+        if args.json:
+            print(json.dumps(res.as_dict(), ensure_ascii=False, indent=2))
+        else:
+            print(launches.format_report(res))
+        return 0
+    finally:
+        store.close()
+
+
 def cmd_report(args) -> int:
     cfg, store = _open(args)
     try:
@@ -389,6 +407,16 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--bootstrap", type=int, default=2_000,
                     help="bootstrap 重采样次数（0 = 关掉）")
     sp.set_defaults(func=cmd_coldstart)
+
+    sp = sub.add_parser(
+        "launches", help="启动预测：用户主动启动占比 + 解锁后 top-k"
+    )
+    sp.add_argument("--json", action="store_true")
+    sp.add_argument("--horizon-min", type=float, default=5.0,
+                    help="解锁后看多久（默认 5 分钟）")
+    sp.add_argument("--match-s", type=float, default=10.0,
+                    help="启动后多久内出现同名前台，算用户主动启动")
+    sp.set_defaults(func=cmd_launches)
 
     sp = sub.add_parser("report", help="可读报告")
     sp.add_argument("--limit", type=int, default=12)

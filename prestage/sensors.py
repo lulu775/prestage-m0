@@ -1,10 +1,10 @@
-"""六个探针。
+"""七个探针。
 
 每个探针只做一件事：把系统状态的一次变化变成一条事件。
 探针里没有业务逻辑，也没有 IO 之外的副作用。
 
 所有探针的共同约束：
-  - 永不读取内容（标题、剪贴板内容、文件内容）
+  - 永不读取内容（标题、剪贴板内容、文件内容、命令行）
   - 永不发起网络请求
   - 单次调用必须在毫秒级返回；可能阻塞的调用走 _Guarded 的看门狗
 """
@@ -340,6 +340,82 @@ class ClipboardSensor(Sensor):
         return [RawEvent(now_ms, "clipboard", {"kind": kind})]
 
 
+# 系统壳 / 服务 / 更新器：它们的"启动"不是用户主动启动，先把最吵的挡掉。
+# 不做白名单，是因为用户装什么应用我们不知道；宁可多记几条 `visible=False` 的，
+# 让分析层去过滤，也不要把用户的应用漏掉。
+_PROCESS_DENY = frozenset({
+    "svchost.exe", "conhost.exe", "dllhost.exe", "runtimebroker.exe",
+    "backgroundtaskhost.exe", "taskhostw.exe", "sihost.exe", "ctfmon.exe",
+    "searchhost.exe", "searchapp.exe", "startmenuexperiencehost.exe",
+    "shellexperiencehost.exe", "textinputhost.exe", "applicationframehost.exe",
+    "lockapp.exe", "logonui.exe", "dwm.exe", "winlogon.exe", "csrss.exe",
+    "smss.exe", "services.exe", "lsass.exe", "wininit.exe", "spoolsv.exe",
+    "fontdrvhost.exe", "audiodg.exe", "securityhealthsystray.exe",
+})
+
+
+class ProcessSensor(Sensor):
+    """新进程启动 → `process_start` 事件。
+
+    只做 PID 差分，不打开进程、不读命令行。payload 只有 exe 名和两个提示位：
+      - `visible`：启动时有没有可见顶层窗口（后台服务/渲染子进程通常是 False）
+      - `foreground`：启动时是不是前台进程
+    这两个位不是最终判据，只是让分析层能把"用户启动"和"后台拉起"分开。
+
+    第一次 poll 只建基线，不会把开机时已经在跑的应用全部报成"启动"。
+    """
+
+    name = "processes"
+
+    def __init__(self, cfg: Config) -> None:
+        self.cfg = cfg
+        self._seen: set[int] | None = None
+        self._own_pid = os.getpid()
+
+    def poll(self, now_ms: int) -> list[RawEvent]:
+        procs = win32api.list_processes()
+        if not procs:
+            # 快照失败时不能把 _seen 清空，否则下一次会把满屏进程当新启动。
+            return []
+        current = {int(p["pid"]) for p in procs}
+        if self._seen is None:
+            self._seen = current
+            return []
+
+        new = [p for p in procs if int(p["pid"]) not in self._seen]
+        self._seen = current
+        if not new:
+            return []
+
+        by_pid = {int(p["pid"]): str(p.get("name", "")) for p in procs}
+        visible = win32api.visible_process_ids()
+        fg = win32api.foreground_process()
+        fg_pid = fg[0] if fg else 0
+        events: list[RawEvent] = []
+        for p in new:
+            pid = int(p.get("pid", 0))
+            name = str(p.get("name", "")).strip()
+            if not pid or not name or pid == self._own_pid:
+                continue
+            if name.casefold() in _PROCESS_DENY:
+                continue
+            events.append(
+                RawEvent(
+                    now_ms,
+                    "process_start",
+                    {
+                        "app": name,
+                        # 父进程名是区分“用户从桌面双击”和“shell/代理拉起”的关键；
+                        # 现在不记，3 天后就没法补。
+                        "parent": by_pid.get(int(p.get("ppid", 0)), ""),
+                        "visible": pid in visible,
+                        "foreground": pid == fg_pid,
+                    },
+                )
+            )
+        return events
+
+
 def build_sensors(cfg: Config) -> list[Sensor]:
     sensors: list[Sensor] = [
         SessionSensor(),
@@ -351,4 +427,6 @@ def build_sensors(cfg: Config) -> list[Sensor]:
         sensors.append(RecentFilesSensor(cfg))
     if cfg.enable_clipboard:
         sensors.append(ClipboardSensor())
+    if cfg.enable_processes:
+        sensors.append(ProcessSensor(cfg))
     return sensors
