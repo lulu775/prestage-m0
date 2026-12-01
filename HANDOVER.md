@@ -1,7 +1,7 @@
 # 交接文档
 
 > 预置层（Pre-Stage Layer）· M0
-> 版本 0.3.5 ｜ 162 个测试全绿 ｜ 交接日期 2026-11-28
+> 版本 0.3.6 ｜ 164 个测试全绿 ｜ 交接日期 2026-12-01
 
 **如果你只读三份**：这份 → `设计文档-v0.1.md`（为什么做）→ `analysis-spec.md`（数据出来怎么判）。
 安全边界在哪看 `promises.md`。
@@ -28,7 +28,7 @@ coldstart 已有 14 个窗口；启动预测（`process_start`）刚开始采，
 | 阶段 | 状态 |
 |---|---|
 | 设计（M0 方案） | ✅ 冻结在 `设计文档-v0.1.md`（含附录 A 的实现偏差） |
-| 采集层 | ✅ 7 个探针，162 个测试，长跑 2 万 tick 无泄漏 |
+| 采集层 | ✅ 7 个探针，164 个测试，长跑 2 万 tick 无泄漏 |
 | 离线分析管线 | ✅ episode 切分 / 检索式预测 / recall@k |
 | 主指标 | ✅ `metrics`：`time_to_first_file_open` + 95% CI + 覆盖率 + 决策门 |
 | 代理指标 | ✅ `stability`：episode 单位的 app 级稳定时间 |
@@ -38,7 +38,7 @@ coldstart 已有 14 个窗口；启动预测（`process_start`）刚开始采，
 | 分析口径 | ✅ **已落成 `analysis-spec.md`**，实现与测试同步 |
 | 存储故障 | ✅ 缺陷 A/B 已修：BUSY 不再误停机，批次会补写 |
 | 开机自启 | ✅ 本机已装用户级任务计划 `PreStage M0`（登录后 30s，隐藏窗口，普通权限） |
-| **真实数据** | ⚠️ **179 小时窗口 / 4152 条事件**（8 天）；19 次 unlock，主指标仍 <10，coldstart 14 个窗口，process_start 62 条 |
+| **真实数据** | ⚠️ **15244 条事件**（7 天 TTL 内）；主指标仍 <10，coldstart 14 个窗口，process_start 刚开始采 |
 | 执行层（L0/L1） | ❌ 按设计，**在数据出来之前不许写** |
 
 ---
@@ -50,19 +50,22 @@ coldstart 已有 14 个窗口；启动预测（`process_start`）刚开始采，
 ├── HANDOVER.md                 ← 本文件
 ├── README.md                   ← 怎么跑
 ├── analysis-spec.md            ← 分析口径定稿：跑数据前必读
-├── CHANGELOG.md                ← v0.1 → v0.3.5 每一处修改的理由
+├── CHANGELOG.md                ← v0.1 → v0.3.6 每一处修改的理由
 ├── promises.md                 ← 承诺表：不变量 / 护栏 / 非目标 / 可靠性
 ├── 设计文档-v0.1.md             ← 设计与论证（第 20 节是一页纸总结）
 ├── prestage\                   ← 26 个 .py（含 `__init__` / `__main__`）
-├── tests\                      ← 162 个用例（含 metrics / stability / coldstart / processes / launches）
-└── tools\                      ← 合成数据、出网冒烟、开机自启启动器/安装脚本
+├── tests\                      ← 164 个用例（含 metrics / stability / coldstart / processes / launches）
+├── tools\                      ← 合成数据、出网冒烟、开机自启启动器/安装脚本
+├── data\                       ← 运行时库 + 日志（不进 git；数据/日志都在项目内）
+└── .prestage-state\            ← 存储失败标记（不进 git）
 ```
 
 **git 历史**（每个提交对应一次实质变更）：
 
 ```
-本次   v0.3.5  启动预测：process_start 探针 + launches          147 → 162 测试
-上次   v0.3.4  冷启动窗口 coldstart（A 方案）                     139 → 147 测试
+本次   v0.3.6  自包含：数据/日志/失败标记收进项目                 162 → 164 测试
+上次   v0.3.5  启动预测：process_start 探针 + launches          147 → 162 测试
+       v0.3.4  冷启动窗口 coldstart（A 方案）                     139 → 147 测试
        v0.3.3  代理指标 stability + coverage 修复                 132 → 139 测试
 2bc41f9  v0.3.2  修缺陷 A/B + 主指标 metrics + analysis-spec     111 → 132 测试
 dc8894d  v0.3.1  存储故障可见化 + 三桶承诺表                        106 → 111 测试
@@ -124,14 +127,15 @@ powershell -ExecutionPolicy Bypass -File .\tools\install_autostart.ps1 -Remove
 Stop-ScheduledTask -TaskName 'PreStage M0'      # 只停当前实例
 ```
 
-日志：`%LOCALAPPDATA%\PreStage\collector.log`。
+日志：`<项目根>\data\collector.log`。
 **手动 `run` 前先停任务**，否则会有两个采集器同时写库（BUSY 能兜住，但事件会重复）。
 
 本机另外一件事：**Ollama 的开机自启已关闭**（Startup 里的 `Ollama.lnk` 改名成
 `Ollama.lnk.disabled`，备份在 `<项目根>\backup\ollama-autostart-2026-11-20\Ollama.lnk`）。
 它当前仍在运行，只是下次登录不会再自动起来。
 
-数据在 `%LOCALAPPDATA%\PreStage\prestage.db`：单文件、DPAPI 加密、DACL 只给当前用户、7 天 TTL。
+数据在 `<项目根>\data\prestage.db`：单文件、DPAPI 加密、DACL 只给当前用户、7 天 TTL。
+`data\`（库 + 日志）和 `.prestage-state\`（失败标记）都在项目里，都不进 git。
 跑测试：`.\run_tests.ps1`（或 `python -m unittest discover -s tests -t .`）。
 
 ---
@@ -173,12 +177,15 @@ Stop-ScheduledTask -TaskName 'PreStage M0'      # 只停当前实例
    事件"截断，最多低估 10 分钟，不会把关机过夜算成运行。
 4. **只读注入 / cap 投影还没在真机验**：kill 重启已经验过（强杀后 60s 自动拉起）；
    只读目录注入和 24h 事件量投影还没做。
-5. **`file_open` 信号在这台机器上几乎是空的**：62 小时只有 24 条，且多是 zip /
-   截图 / 文件夹；只有 5 个 episode 进主指标。coldstart 已经有 14 个窗口，
+5. **`file_open` 信号在这台机器上几乎是空的**：7 天 TTL 内只有几十条，且多是
+   zip / 截图 / 文件夹；只有 5 个 episode 进主指标。coldstart 已经有 14 个窗口，
    30s 中位数 11.1s / 2 切，60s 75s / 5 切；方向是"有一小段切换，不是分钟级找文件"。
 6. **启动预测的定义还是保守的**：只认 explorer / 开始菜单 / 搜索启动；终端里
-   敲命令拉起的 GUI 会漏。`process_start` 62 条里有 49 条是加 `parent` 之前的
-   legacy，不能计入。等 3–5 天再算占比 / top-3 / 延迟（见 `analysis-spec.md` §15）。
+   敲命令拉起的 GUI 会漏。首批 62 条 `process_start` 里有 49 条是加 `parent`
+   之前的 legacy，不能计入。等 3–5 天再算占比 / top-3 / 延迟
+   （见 `analysis-spec.md` §15）。
+7. **数据现在在仓库目录内**：`data/` 不进 git，但整目录备份 / 同步会带走加密库；
+   同用户代码仍能解密（NONGOAL-01）。这是"自包含"的代价。
 
 ---
 
@@ -235,7 +242,7 @@ time_to_first_file_open = min(first_touch of file 资源) − episode.started_at
 ```
 1. 30 分钟 pilot（在目标机器上，用 --recent-files-poll-s 1.0）：
    ├─ 正常跑，确认 event_count 在涨、doctor 干净、退出码 0
-   ├─ 只读注入：data_dir 指向拒绝写的位置 → 退出码 5、%TEMP% 标记出现
+   ├─ 只读注入：data_dir 指向拒绝写的位置 → 退出码 5、`.prestage-state/` 标记出现
    ├─ BUSY 注入：另开连接持写锁 30 秒 → 不误停（这一条验的就是缺陷 B）
    ├─ kill 重启：两段 collector_started/stopped、计数继承、metrics 的 coverage 能算出两段
    └─ cap 投影：24h 事件量 > 80% 上限就先调 max_events_per_day

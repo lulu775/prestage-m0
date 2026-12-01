@@ -32,5 +32,17 @@ try {
     Write-Host "全部通过。" -ForegroundColor Green
 }
 finally {
+    # 测试会建 %TEMP%\prestage-* 临时库；跑完收掉，别让测试数据散在系统临时目录。
+    Get-ChildItem -LiteralPath $env:TEMP -Directory -Filter 'prestage-*' `
+        -ErrorAction SilentlyContinue |
+        Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+    # 测试的失败标记目录也可能留在 %TEMP%；空了就删。
+    $state = Join-Path $env:TEMP '.prestage-state'
+    if (Test-Path -LiteralPath $state) {
+        if ((Get-ChildItem -LiteralPath $state -Force -ErrorAction SilentlyContinue |
+                Measure-Object).Count -eq 0) {
+            Remove-Item -LiteralPath $state -Force -ErrorAction SilentlyContinue
+        }
+    }
     Pop-Location
 }

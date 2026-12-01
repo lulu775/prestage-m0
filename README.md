@@ -1,7 +1,7 @@
 # 预置层 · M0
 
 > 一个只做准备、不做决定、不打扰的系统级中间层。
-> **当前是 M0：只采集、只评估，不做任何准备动作。**（实现版本 v0.3.5）
+> **当前是 M0：只采集、只评估，不做任何准备动作。**（实现版本 v0.3.6）
 
 设计文档：[设计文档-v0.1.md](设计文档-v0.1.md)
 分析口径：[analysis-spec.md](analysis-spec.md)
@@ -68,7 +68,8 @@ $env:PYTHONPATH = (Get-Location).Path
 & $py -m prestage wipe
 ```
 
-数据默认在 `%LOCALAPPDATA%\PreStage\prestage.db`，单文件、可删。
+数据默认在 `<项目根>\data\prestage.db`，单文件、可删。
+`data/` 放库和日志，`.prestage-state/` 放失败标记；两者都在项目里，都不进 git。
 载荷用 DPAPI 加密：**跨用户、跨机器拿到的只是密文；以你身份运行的进程可以解密**。
 目录与文件的 ACL 只给当前用户——它防的是其他用户，不防同用户代码。
 
@@ -90,7 +91,7 @@ powershell -ExecutionPolicy Bypass -File .\tools\install_autostart.ps1 -Start
 powershell -ExecutionPolicy Bypass -File .\tools\install_autostart.ps1 -Remove
 ```
 
-日志：`%LOCALAPPDATA%\PreStage\collector.log`。
+日志：`<项目根>\data\collector.log`。
 链路：`任务计划 → wscript.exe → start_prestage.vbs → start_prestage.cmd → python -m prestage --recent-files-poll-s 1.0 run`。
 
 **同一时间只跑一个采集器**：任务已经用 `IgnoreNew` 防重复；要手动 `run` 之前先停任务
@@ -102,7 +103,7 @@ powershell -ExecutionPolicy Bypass -File .\tools\install_autostart.ps1 -Remove
 .\run_tests.ps1
 ```
 
-当前 162 个用例全部通过（v0.3.5）。`soak` 只验证链路与资源曲线，不证明预测结论；
+当前 164 个用例全部通过（v0.3.6）。`soak` 只验证链路与资源曲线，不证明预测结论；
 `metrics` / `stability` / `coldstart` 的测试用合成数据，只验证口径，不证明任何现实数字。
 
 ---
@@ -159,7 +160,7 @@ tools/install_autostart.ps1  登录自启（用户级任务计划，无管理员
 tools/start_prestage.vbs     隐藏窗口启动器（任务计划调用它）
 tools/start_prestage.cmd     设 PYTHONPATH / 日志 / 实验轮询参数
 analysis-spec.md          分析口径定稿（先看它，再碰真实数据）
-tests/                    162 个用例（37 核心 / 66 安全 / 10 lnk / 4 端到端 / 4 长跑 / 12 主指标 / 6 稳定性 / 8 冷启动 / 6 进程 / 9 启动）
+tests/                    164 个用例（38 核心 / 67 安全 / 10 lnk / 4 端到端 / 4 长跑 / 12 主指标 / 6 稳定性 / 8 冷启动 / 6 进程 / 9 启动）
 ```
 
 ---
@@ -219,7 +220,7 @@ tests/                    162 个用例（37 核心 / 66 安全 / 10 lnk / 4 端
 | 项 | 证据 |
 |---|---|
 | 单探针异常不杀采集器 | `test_sensor_exception_does_not_kill_collector` |
-| 普通存储失败 1s→60s 退避，5 次停机，%TEMP% 标记，doctor 可报 | `test_store_failure_backs_off_then_halts`、`test_doctor_reports_previous_storage_failure` |
+| 普通存储失败 1s→60s 退避，5 次停机，`.prestage-state/` 标记，doctor 可报 | `test_store_failure_backs_off_then_halts`、`test_doctor_reports_previous_storage_failure` |
 | BUSY/LOCKED 不停机、批次补写；READONLY/FULL 首次即停 | `test_busy_is_not_counted_as_failure_and_keeps_batch`、`test_busy_batch_is_written_after_lock_released`、`test_readonly_halts_immediately`、`test_disk_full_halts_immediately`、`test_real_sqlite_busy_is_recovered` |
 | 数据提交成功后账本写失败不影响返回值（缺陷 A） | `test_ledger_failure_does_not_fail_committed_write`、`test_throttle_ledger_failure_is_not_a_store_failure` |
 | 干净运行清除旧失败标记 | `test_clean_run_clears_stale_failure_mark` |
@@ -264,17 +265,18 @@ tests/                    162 个用例（37 核心 / 66 安全 / 10 lnk / 4 端
 | lock 事件不进入 episode | 会话结束时间最多低估一个 `idle_gap` | M1（独立 session 边界表） |
 | replay 的 pool 均值混入 0 | 空预测与"池子未命中"无法区分 | M1（改报"无候选 episode 占比"） |
 | 主指标只覆盖有 `file_open` 的长会话 | 深度专注 / 继续工作会被单列，不能外推到全体 | 口径限制（`analysis-spec.md` §4/§10），M1 接文件关闭信号后再扩 |
-| `file_open` 只来自 Windows Recent | 62 小时只有 24 条，且多是 zip / 截图 / 文件夹；IDE / 终端不进这个信号 | **当前最硬的问题**：先换信号或换问题（HANDOVER §5） |
+| `file_open` 只来自 Windows Recent | 7 天 TTL 内只有几十条，且多是 zip / 截图 / 文件夹；IDE / 终端不进这个信号 | **当前最硬的问题**：先换信号或换问题（HANDOVER §5） |
 | 代理指标是 app 级 | "稳定在 VS Code"不等于找到那个文件 | 只作方向判断（`analysis-spec.md` §12） |
 | coldstart 的窗口/去重是先验 | 10 分钟窗口、5 分钟去重都会影响样本数 | 参数可调，报告写死；只回答抖动（`analysis-spec.md` §13） |
 | 启动预测只认 shell 启动 | 终端 / 启动器拉起的 GUI 应用会漏；UWP 父进程不可靠 | 保守定义，宁可漏（`analysis-spec.md` §15） |
+| 数据在项目目录内 | 整目录备份 / 同步会带走加密库 | 自包含的代价；同用户代码仍可解密（NONGOAL-01） |
 | coverage 依赖账本配对 | 强杀 / 清账本会让覆盖率偏低 | 强杀时算到本轮最后一次事件，最多低估 10 分钟，不虚高 |
 
 **已解决**：完整路径（`lnk.py` 手写 MS-SHLLINK 解析，本机 393 个快捷方式里
 解析出 122 个真实路径）、长跑泄漏（`soak`）、ACL（`acl.py`）、
 日志明文（`logsafe.py`，含异常栈）、锁屏误判（`desktop_state()` 多信号 + 迟滞）、
 每日上限跨重启失效、UDP 出网旁路。
-**存储故障不再静默**：连续失败按 1s→60s 退避，5 次后停机、在 `%TEMP%`
+**存储故障不再静默**：连续失败按 1s→60s 退避，5 次后停机、在 `.prestage-state/`
 留标记，`run` 返回非零，`doctor` 报"上次运行 N 次写入失败"。
 **BUSY 不再误杀采集器**：按 SQLite 错误码分流——BUSY/LOCKED 只退避、批次留在
 内存里补写，READONLY/FULL 第一次就停；提交后的账本失败不再往回污染统计。

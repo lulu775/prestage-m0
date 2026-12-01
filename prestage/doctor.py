@@ -12,7 +12,7 @@ import time
 from dataclasses import dataclass
 
 from . import acl, netguard, recovery, win32api
-from .config import HARD_CAPS, Config
+from .config import HARD_CAPS, REPO_ROOT, Config
 from .crypto import make_vault, selftest
 from .errors import Win32Unavailable
 from .store import Store
@@ -77,7 +77,7 @@ def run(cfg: Config, store: Store | None = None) -> list[Check]:
         checks.append(Check("事件存量", True, f"{n} 条"))
 
     # 上一次运行是否因为存储写不进去而停机。这条检查必须在库打不开时也能报：
-    # 标记在 %TEMP%，不依赖 store。
+    # 标记在 .prestage-state/，不依赖 store。
     mark = recovery.read_mark(cfg)
     if mark is not None:
         if mark.get("corrupt"):
@@ -133,13 +133,17 @@ def run(cfg: Config, store: Store | None = None) -> list[Check]:
 
     # 数据目录
     data_dir = str(cfg.data_dir)
+    repo = str(REPO_ROOT)
     local = os.environ.get("LOCALAPPDATA", "")
+    under_repo = _is_under(data_dir, repo)
     under_user = _is_under(data_dir, local) if local else False
     checks.append(
         Check(
             "数据目录位置",
-            under_user,
-            data_dir if under_user else f"{data_dir}（不在当前用户 LOCALAPPDATA 下）",
+            under_repo or under_user,
+            f"{data_dir}（项目目录内，自包含）" if under_repo
+            else (data_dir if under_user
+                  else f"{data_dir}（不在项目目录 / LOCALAPPDATA 下）"),
         )
     )
 

@@ -9,7 +9,7 @@
     python -m prestage purge
     python -m prestage wipe
 
-所有写入路径都在 --data-dir 下（默认 %LOCALAPPDATA%\\PreStage）。
+所有写入路径都在 --data-dir 下（默认 <项目根>/data）。
 出网守卫在 main() 里无条件安装——没有"关掉它"的开关。
 """
 

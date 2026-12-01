@@ -644,7 +644,24 @@ class TestCollectorResilience(unittest.TestCase):
 
 
 class TestStorageFailurePolicy(unittest.TestCase):
-    """存储写不进去时：退避、计数、停机、%TEMP% 标记、doctor 可见。"""
+    """存储写不进去时：退避、计数、停机、.prestage-state 标记、doctor 可见。"""
+
+    def test_failure_mark_is_beside_data_dir(self):
+        """标记不能散到 %TEMP%：放在数据目录的同级 .prestage-state/。"""
+        cfg = Config(
+            data_dir=Path(tempfile.mkdtemp(prefix="prestage-mark-")) / "data"
+        )
+        cfg.data_dir.mkdir()
+        try:
+            mark = recovery.write_mark(
+                cfg, failures=1, error_type="OSError", ts_ms=1
+            )
+            self.assertEqual(
+                mark.parent, cfg.data_dir.parent / ".prestage-state"
+            )
+            self.assertEqual(recovery.read_mark(cfg)["failures"], 1)
+        finally:
+            recovery.clear_mark(cfg)
 
     class BoomStore:
         def __init__(self):

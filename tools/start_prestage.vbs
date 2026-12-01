@@ -19,7 +19,7 @@ On Error Resume Next
 rc = sh.Run(cmd, 0, True)
 If Err.Number <> 0 Then
     ' A hidden process that fails to start is invisible; leave one log line.
-    logDir = sh.ExpandEnvironmentStrings("%LOCALAPPDATA%") & "\PreStage"
+    logDir = root & "\data"
     If Not fso.FolderExists(logDir) Then fso.CreateFolder(logDir)
     logFile = logDir & "\collector.log"
     Set f = fso.OpenTextFile(logFile, 8, True)

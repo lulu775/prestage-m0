@@ -14,7 +14,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from prestage.config import Config, ConfigError
+from prestage.config import REPO_ROOT, Config, ConfigError
 from prestage.episode import build, segment
 from prestage.predict import predict, similarity
 from prestage.sanitize import (
@@ -65,6 +65,14 @@ class TestConfigCaps(unittest.TestCase):
         cfg = _cfg()
         self.assertTrue(any(str(cfg.data_dir).lower() in e
                             for e in cfg.excludes()))
+
+    def test_default_data_dir_is_inside_project(self):
+        """默认数据目录必须在项目里，不能散到 %LOCALAPPDATA%。"""
+        cfg = Config()
+        self.assertTrue(
+            str(cfg.data_dir).lower().startswith(str(REPO_ROOT).lower())
+        )
+        self.assertEqual(cfg.data_dir.name, "data")
 
     def test_cli_can_set_recent_files_poll(self):
         """experiment 口径：--recent-files-poll-s 1.0 必须真的进到 Config。"""

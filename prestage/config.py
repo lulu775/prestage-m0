@@ -14,6 +14,9 @@ import os
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
+# 项目根目录：数据、日志、失败标记都放在它下面，不往 %LOCALAPPDATA% / %TEMP% 散。
+REPO_ROOT = Path(__file__).resolve().parent.parent
+
 # --------------------------------------------------------------------------
 # 硬上限。改这里需要改测试，这是故意的。
 # --------------------------------------------------------------------------
@@ -60,12 +63,9 @@ def _is_finite_number(value: object) -> bool:
 @dataclass(frozen=True)
 class Config:
     # ---- 存储 ----
-    data_dir: Path = field(
-        default_factory=lambda: Path(
-            os.environ.get("LOCALAPPDATA", str(Path.home()))
-        )
-        / "PreStage"
-    )
+    # 自包含：默认写到 <项目根>/data。不再用 %LOCALAPPDATA%，避免库/日志
+    # 散落在项目目录之外。
+    data_dir: Path = field(default_factory=lambda: REPO_ROOT / "data")
 
     # ---- 留存 ----
     raw_ttl_days: int = 7

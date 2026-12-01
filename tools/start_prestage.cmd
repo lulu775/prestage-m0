@@ -13,15 +13,17 @@ set "PYTHONPATH=%ROOT%"
 set "PYTHONUTF8=1"
 set "PYTHONIOENCODING=utf-8"
 
-if not exist "%LOCALAPPDATA%\PreStage" mkdir "%LOCALAPPDATA%\PreStage"
-set "LOG=%LOCALAPPDATA%\PreStage\collector.log"
+if not exist "%ROOT%\data" mkdir "%ROOT%\data"
+set "DATA=%ROOT%\data"
+set "LOG=%DATA%\collector.log"
 
 set "TRIES=0"
 
 :run
 echo [%DATE% %TIME%] start attempt %TRIES% >> "%LOG%"
 rem --recent-files-poll-s 1.0 is required by analysis-spec.md section 3
-"%PYTHON_EXE%" -m prestage --recent-files-poll-s 1.0 run >> "%LOG%" 2>&1
+rem --data-dir keeps the DB/log inside the project folder.
+"%PYTHON_EXE%" -m prestage --data-dir "%DATA%" --recent-files-poll-s 1.0 run >> "%LOG%" 2>&1
 set "RC=%ERRORLEVEL%"
 echo [%DATE% %TIME%] exit %RC% >> "%LOG%"
 

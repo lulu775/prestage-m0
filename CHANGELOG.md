@@ -1,5 +1,32 @@
 # 变更记录
 
+## v0.3.6 — 2026-12-01
+
+自包含：运行数据、日志、失败标记全部留在 `预置层` 里，不再写
+`%LOCALAPPDATA%` / `%TEMP%`。测试 162 → 164。
+
+### 变更
+
+- **默认数据目录** — `Config.data_dir` 从 `%LOCALAPPDATA%\PreStage` 改为
+  `<项目根>/data`；旧库已迁移到 `<项目根>\data\prestage.db`。
+- **启动器** — `start_prestage.cmd` 显式传 `--data-dir <root>\data`，日志写到
+  `<root>\data\collector.log`；`start_prestage.vbs` 的启动失败日志也落在
+  `<root>\data`；`install_autostart.ps1` 提示新路径。
+- **失败标记** — `recovery.py` 从 `%TEMP%` 改为数据目录同级
+  `.prestage-state/`；数据目录写不进去时仍能留证，但不会散到 TEMP。
+- **doctor** — "数据目录位置"接受项目目录内，显示"自包含"。
+- **测试** — 新增"默认数据目录在项目内"、"失败标记在数据目录同级"两条；
+  162 → 164。
+- **测试临时目录** — `run_tests.ps1` 跑完清掉 `%TEMP%\prestage-*`，不再把
+  测试产生的加密库留在系统临时目录（这次手工清了 182 个历史目录）。
+- **迁移** — 旧 `%LOCALAPPDATA%\PreStage` 已整体搬走并删除空目录；
+  采集器已按新路径重启；`data/`、`.prestage-state/` 都进了 `.gitignore`。
+
+### 代价
+
+- 数据现在在仓库目录内。`data/` 不进 git，但会被整目录备份 / 同步工具带走；
+  库仍是 DPAPI 加密 + ACL 只给当前用户，但"同用户代码可解密"这个非目标不变。
+
 ## v0.3.5 — 2026-11-28
 
 启动预测的基础设施：`process_start` 探针 + `launches` 分析。测试 147 → 162。

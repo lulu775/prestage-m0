@@ -54,7 +54,7 @@
 | ID | 断言 | 证据 |
 |---|---|---|
 | REL-01 | 单探针异常不会杀死采集器 | `test_sensor_exception_does_not_kill_collector` |
-| REL-02 | 普通存储故障按 1s→60s 退避；连续 5 次失败停机；%TEMP% 留标记；doctor 可报 | `test_store_failure_backs_off_then_halts`、`test_doctor_reports_previous_storage_failure`、`test_cmd_run_returns_nonzero_when_halted` |
+| REL-02 | 普通存储故障按 1s→60s 退避；连续 5 次失败停机；`.prestage-state/` 留标记；doctor 可报 | `test_store_failure_backs_off_then_halts`、`test_doctor_reports_previous_storage_failure`、`test_cmd_run_returns_nonzero_when_halted` |
 | REL-03 | 干净结束的采集清除上一次失败标记（只有 BUSY 重试也算干净） | `test_clean_run_clears_stale_failure_mark`、`test_busy_only_run_clears_stale_failure_mark` |
 | REL-04 | 单拍事件总量硬上限 4096；单日条数 / 单条载荷上限 | `test_single_tick_batch_is_bounded`、`test_daily_cap_enforced`、`test_oversized_payload_dropped`、`test_cap_survives_reopen`、`test_cap_survives_purge`、`test_cap_resets_after_wipe` |
 | REL-05 | 单探针看门狗：超时丢弃、连续超时停用 | `test_guarded_call_times_out_and_disables` |

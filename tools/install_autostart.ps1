@@ -8,7 +8,7 @@
 # 特点：
 #   - 普通权限（RunLevel Limited），不需要管理员
 #   - 只在当前用户登录时触发（采集器要用用户会话的探针和 DPAPI）
-#   - 隐藏窗口；日志在 %LOCALAPPDATA%\PreStage\collector.log
+#   - 隐藏窗口；日志在 <repo>\data\collector.log
 #   - 采集器崩溃时由启动器自己重试（最多 3 次，60s 间隔）；
 #     Task Scheduler 的 RestartOnFailure 在本机实测不生效，所以不依赖它
 #   - 不做执行时间限制
@@ -81,7 +81,7 @@ $task = Get-ScheduledTask -TaskName $TaskName
 Write-Host "已注册任务：$TaskName（状态 $($task.State)）"
 Write-Host "  用户    $User（普通权限，仅登录时运行）"
 Write-Host "  启动    wscript.exe //nologo `"$Vbs`""
-Write-Host "  日志    $env:LOCALAPPDATA\PreStage\collector.log"
+Write-Host "  日志    $Root\data\collector.log"
 Write-Host "  立即跑  powershell -ExecutionPolicy Bypass -File `"$PSCommandPath`" -Start"
 Write-Host "  移除    powershell -ExecutionPolicy Bypass -File `"$PSCommandPath`" -Remove"
 

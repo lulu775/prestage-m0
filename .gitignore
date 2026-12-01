@@ -7,6 +7,8 @@ __pycache__/
 .prestage*/
 .venv/
 venv/
+data/
+.prestage-state/
 
 # 外部备份（Ollama 启动项等，不随仓库分发）
 backup/
