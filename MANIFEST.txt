@@ -1,18 +1,20 @@
-预置层（Pre-Stage Layer） v0.3.6 —— 构建清单
+预置层（Pre-Stage Layer） v0.3.7 —— 构建清单
 ========================================================
-构建时间   2026-12-01 18:49:35
-版本       prestage 0.3.6
+构建时间   2026-12-01 19:07:34
+版本       prestage 0.3.7
 运行环境   3.13.9 / Windows-11-10.0.26300-SP0
 文件数     50
-总行数     11005
+总行数     11094
 
 测试
 --------------------------------------------------------
 python -m unittest discover -s tests -t .
-164 passed  (38 核心 / 67 安全 / 10 lnk / 4 端到端 / 4 长跑 / 12 主指标 / 6 稳定性 / 8 冷启动 / 6 进程 / 9 启动)
+166 passed  (38 核心 / 67 安全 / 10 lnk / 4 端到端 / 4 长跑 / 12 主指标 / 6 稳定性 / 8 冷启动 / 8 进程 / 9 启动)
 
-git 历史（v0.3.6 之前）
+git 历史（v0.3.7 之前）
 --------------------------------------------------------
+460d782 2026-12-01 整理：删除旧副本，v0.3.1 快照归档到 backup/
+7135734 2026-12-01 v0.3.6 数据/日志/失败标记收进项目           162 → 164 测试
 c159d80 2026-11-28 v0.3.5 启动预测 process_start + launches     147 → 162 测试
 adfd30f 2026-11-23 v0.3.4 冷启动窗口 coldstart（A 方案）        139 → 147 测试
 35b4a58 2026-11-22 v0.3.3 代理指标 stability + coverage 修复     132 → 139 测试
@@ -20,30 +22,28 @@ adfd30f 2026-11-23 v0.3.4 冷启动窗口 coldstart（A 方案）        139 →
 dc8894d 2026-11-09 v0.3.1 存储故障可见化 + 三桶承诺表        106 → 111 测试
 c43c44a 2026-11-09 v0.3.0 第二轮自审，19 处缺陷修复           84 → 106 测试
 46c5bb6 2026-11-09 v0.2.0 版本号 + 变更记录
-4d8bb85 2026-11-09 v0.2   修掉 M0 交付时列出的五个短板        55 → 84 测试
-e4af820 2026-11-09 M0     采集层 + 离线回放 + 29 条安全测试
 
-本包在 v0.3.5 基础上把运行数据/日志/失败标记收进项目（data/、.prestage-state/），
-另含 backup/（Ollama 启动项 + v0.3.1 历史快照），三者都不随仓库分发。
+本包在 v0.3.6 基础上把 process_start 收窄到候选 GUI 启动，清掉 1.16 万条噪声，
+另含 backup/（Ollama 启动项 + v0.3.1 历史快照），均不随仓库分发。
 
 文件清单（sha256 前 16 位）
 --------------------------------------------------------
 1f9010124bb076d8        214     19行  .gitignore
-cdc17d75ef04f75a      19178    415行  analysis-spec.md
-61504ed285044c1f      21522    356行  CHANGELOG.md
-9035635a736883c3      16357    296行  HANDOVER.md
-334a5e7a7e7e720c        336      9行  prestage\__init__.py
+3310b6caa5bc77d5      19907    424行  analysis-spec.md
+33c1b520ab755084      22859    379行  CHANGELOG.md
+4888f6b40cdbe9b8      17146    306行  HANDOVER.md
+6b936e207ed648aa        336      9行  prestage\__init__.py
 935a1c1166b0c1ea         48      3行  prestage\__main__.py
 e7a846a5f387ceee      12447    315行  prestage\acl.py
 b4fee48b18cca7ae      16317    465行  prestage\cli.py
 ed9d04f650d3f36b       8341    232行  prestage\coldstart.py
 ac22afb028d7f0de      17525    422行  prestage\collector.py
-dc22f48c48fbc688       5088    131行  prestage\config.py
+419f075733071d30       5567    143行  prestage\config.py
 7d63d302ff8733dd       5006    146行  prestage\crypto.py
 566deef686befb27       6150    172行  prestage\doctor.py
 17024b77d63220c4       5788    183行  prestage\episode.py
 997339be98a0ffd0        367     15行  prestage\errors.py
-d1f7e2c6918d8c68       9393    244行  prestage\launches.py
+8c2ac0533063b4e9       8819    230行  prestage\launches.py
 025e7435d36de266       4802    149行  prestage\lnk.py
 1ea11bb42bb4ef9e       3974    100行  prestage\logsafe.py
 e9381faf2c20ea2c      14128    376行  prestage\metrics.py
@@ -53,22 +53,22 @@ fb64084e6ef54a12       2237     64行  prestage\openloops.py
 4697461e23bd2e7e       2550     78行  prestage\recovery.py
 048a254333fe4eb3       6472    170行  prestage\replay.py
 3776b3566670d9b9       4952    149行  prestage\sanitize.py
-bb88b89e064c36a6      16006    432行  prestage\sensors.py
+3df29495c185f668      16422    441行  prestage\sensors.py
 f2e65473473bb530       7048    192行  prestage\soak.py
 efb05274b4dfb047      10034    269行  prestage\stability.py
 544b403911048eee      24073    625行  prestage\store.py
 09d360f2e5b6a26c      17860    517行  prestage\win32api.py
 667f9efd2d37b4a2       7479     73行  promises.md
-7361221c90ae8021      18365    312行  README.md
+0a4ff4e345feb17f      18875    317行  README.md
 0d4667adbca11c9d       1805     48行  run_tests.ps1
 e3b0c44298fc1c14          0      0行  tests\__init__.py
 2e4853906ee70ede       6278    187行  tests\test_coldstart.py
 97ad63e496f12135      19833    467行  tests\test_core.py
-b8741f8a8ce4f5d3       6301    187行  tests\test_launches.py
+c43601337ace6f4f       6305    187行  tests\test_launches.py
 39aa5d94abfa7448       4778    145行  tests\test_lnk.py
 59fade3b90630093       9771    241行  tests\test_metrics.py
 8355149d4f7cce76       3354     83行  tests\test_pipeline.py
-458116d86c101cd3       4605    112行  tests\test_processes.py
+17876399c7e6814a       6242    147行  tests\test_processes.py
 818036dd5072ff8f      38657    975行  tests\test_security.py
 982bba0ac85c5d0f       2224     58行  tests\test_soak.py
 eed840a6dda03ea6       6663    168行  tests\test_stability.py

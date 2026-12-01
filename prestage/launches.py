@@ -1,13 +1,13 @@
 """启动预测的分析：`process_start` 能回答什么。
 
 只回答三个问题（都是观察，不是因果）：
-1. 用户主动启动占全部进程启动的比例；
+1. 用户主动启动占**候选 GUI 启动**的比例（候选 = 用户 shell / 可见窗口 / 前台）；
 2. 每次 unlock 后 5 分钟，top-1/top-3 能不能命中"下一个启动的 app"，
    和"最常启动" / "上次的 app"两个基线比；
 3. 启动到前台的中位延迟——这是冷启动时间的**粗代理**，不是预热收益；
    真要算收益得做 A/B（预取 vs 不预取），本模块不做。
 
-口径见 `analysis-spec.md` §15（v0.3.5）。
+口径见 `analysis-spec.md` §15（v0.3.5 / v0.3.7）。
 """
 
 from __future__ import annotations
@@ -18,27 +18,12 @@ from collections import Counter
 from dataclasses import dataclass, field
 from statistics import median
 
+from .config import AUTOMATION_PARENTS, USER_SHELLS
 from .store import Store
 
 HORIZON_S = 300.0
 MATCH_S = 10.0
 DELAY_CAP_S = 60.0
-
-# 这些父进程启动的子进程，默认不是“用户从桌面启动了一个应用”：
-# 是代理、shell、脚本、解释器拉起的工具进程。数据和判断分开：
-# 事件里仍然保留 parent，分析层可以改这个集合重算。
-_AUTOMATION_PARENTS = frozenset({
-    "deepseek harness.exe", "powershell.exe", "cmd.exe",
-    "openconsole.exe", "windowsterminal.exe", "python.exe",
-})
-
-# 只认“从桌面/任务栏/开始菜单/搜索”启动的 GUI 应用：
-# 这些入口的父进程是 explorer 或 shell 体验宿主。
-# 从终端里敲命令拉起的 app 不在此列（会漏，但不会被代理的子进程污染）。
-_USER_SHELLS = frozenset({
-    "explorer.exe", "searchhost.exe",
-    "startmenuexperiencehost.exe", "shellexperiencehost.exe",
-})
 
 
 def _base(p: object) -> str:
@@ -117,9 +102,9 @@ def evaluate(
 
     def user_initiated(ev) -> bool:
         parent = _base(ev.payload.get("parent", ""))
-        if parent in _AUTOMATION_PARENTS:
+        if parent in AUTOMATION_PARENTS:
             return False
-        if parent not in _USER_SHELLS:
+        if parent not in USER_SHELLS:
             # svchost / ApplicationFrameHost / 未知父进程：无法证明是用户点的，
             # 暂时不算。宁可漏，不要拿代理自己的窗口充数。
             return False
@@ -131,14 +116,14 @@ def evaluate(
 
     automation = [
         e for e in starts
-        if _base(e.payload.get("parent", "")) in _AUTOMATION_PARENTS
+        if _base(e.payload.get("parent", "")) in AUTOMATION_PARENTS
     ]
     legacy = [
         e for e in starts if not _base(e.payload.get("parent", ""))
     ]
     user = [
         e for e in starts
-        if _base(e.payload.get("parent", "")) in _USER_SHELLS
+        if _base(e.payload.get("parent", "")) in USER_SHELLS
         and user_initiated(e)
     ]
     res.launches = len(starts)
@@ -207,8 +192,9 @@ def format_report(res: LaunchResult) -> str:
     if not res.launches:
         return (
             "─ 启动（process_start）─\n"
-            "  还没有 process_start 事件。\n"
-            "  采集器需要重启一次才会加载新探针。\n"
+            "  还没有候选启动事件。\n"
+            "  用户从桌面 / 开始菜单 / 任务栏启动 GUI 应用时才会记录；\n"
+            "  后台子进程、shell/代理拉起的工具进程不落库。\n"
             "────────────────────────────────────────────────────────"
         )
 

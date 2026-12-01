@@ -29,6 +29,18 @@ HARD_CAPS = {
     "max_queue": 4_096,
 }
 
+# 用户从桌面 / 任务栏 / 开始菜单 / 搜索启动 GUI 应用时，父进程是这些 shell。
+USER_SHELLS = frozenset({
+    "explorer.exe", "searchhost.exe",
+    "startmenuexperiencehost.exe", "shellexperiencehost.exe",
+})
+
+# 代理 / shell / 解释器 / 终端拉起的进程：不是"用户点了应用图标"。
+AUTOMATION_PARENTS = frozenset({
+    "deepseek harness.exe", "powershell.exe", "cmd.exe",
+    "openconsole.exe", "windowsterminal.exe", "python.exe",
+})
+
 # 默认排除的路径前缀。这些地方写满了临时文件、缓存、和别人的东西，
 # 采集它们只会稀释信号，同时放大隐私面。
 _DEFAULT_EXCLUDES = (

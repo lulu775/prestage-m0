@@ -17,7 +17,7 @@ import time
 from typing import Callable
 
 from . import win32api
-from .config import Config
+from .config import USER_SHELLS, Config
 from .logsafe import get as _get_logger
 from .store import RawEvent
 
@@ -399,15 +399,24 @@ class ProcessSensor(Sensor):
                 continue
             if name.casefold() in _PROCESS_DENY:
                 continue
+            parent = by_pid.get(int(p.get("ppid", 0)), "")
+            # 只落"候选 GUI 启动"：从用户 shell 启动、有可见窗口、或启动时前台。
+            # 浏览器/代理/更新器的后台子进程会以每秒几十条的速度刷爆日上限。
+            is_candidate = (
+                parent.casefold() in USER_SHELLS
+                or pid in visible
+                or pid == fg_pid
+            )
+            if not is_candidate:
+                continue
             events.append(
                 RawEvent(
                     now_ms,
                     "process_start",
                     {
                         "app": name,
-                        # 父进程名是区分“用户从桌面双击”和“shell/代理拉起”的关键；
-                        # 现在不记，3 天后就没法补。
-                        "parent": by_pid.get(int(p.get("ppid", 0)), ""),
+                        # 父进程名是区分“用户从桌面双击”和“shell/代理拉起”的关键。
+                        "parent": parent,
                         "visible": pid in visible,
                         "foreground": pid == fg_pid,
                     },

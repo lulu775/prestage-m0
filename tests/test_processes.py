@@ -71,14 +71,49 @@ class TestProcessSensor(unittest.TestCase):
             [{"pid": 7, "name": "x.exe"}, {"pid": 8, "name": "y.exe"}],
         ]
         with mock.patch.object(win32api, "list_processes", side_effect=snaps), \
-                mock.patch.object(win32api, "visible_process_ids", return_value=set()), \
+                mock.patch.object(win32api, "visible_process_ids", return_value={8}), \
                 mock.patch.object(win32api, "foreground_process", return_value=None):
             self.assertEqual(sensor.poll(1_000), [])   # 快照失败，不建基线
             self.assertEqual(sensor.poll(2_000), [])   # 第一次成功：建基线
             evs = sensor.poll(3_000)
             self.assertEqual([e.payload["app"] for e in evs], ["y.exe"])
-            self.assertFalse(evs[0].payload["visible"])
+            self.assertTrue(evs[0].payload["visible"])
             self.assertFalse(evs[0].payload["foreground"])
+
+    def test_background_child_is_suppressed(self):
+        """svchost 拉起的后台子进程不能落库，否则日上限会被刷爆。"""
+        sensor = ProcessSensor(_cfg())
+        snaps = [
+            [{"pid": 2, "name": "svchost.exe"}],
+            [
+                {"pid": 2, "name": "svchost.exe"},
+                {"pid": 3, "name": "child.exe", "ppid": 2},
+            ],
+        ]
+        with mock.patch.object(win32api, "list_processes", side_effect=snaps), \
+                mock.patch.object(win32api, "visible_process_ids", return_value=set()), \
+                mock.patch.object(win32api, "foreground_process", return_value=None):
+            sensor.poll(1_000)
+            self.assertEqual(sensor.poll(2_000), [])
+
+    def test_user_shell_child_is_candidate(self):
+        """从 explorer 启动的进程即使窗口还没出现，也要先落下来。"""
+        sensor = ProcessSensor(_cfg())
+        snaps = [
+            [{"pid": 1, "name": "explorer.exe"}],
+            [
+                {"pid": 1, "name": "explorer.exe"},
+                {"pid": 3, "name": "app.exe", "ppid": 1},
+            ],
+        ]
+        with mock.patch.object(win32api, "list_processes", side_effect=snaps), \
+                mock.patch.object(win32api, "visible_process_ids", return_value=set()), \
+                mock.patch.object(win32api, "foreground_process", return_value=None):
+            sensor.poll(1_000)
+            evs = sensor.poll(2_000)
+            self.assertEqual(len(evs), 1)
+            self.assertEqual(evs[0].payload["app"], "app.exe")
+            self.assertEqual(evs[0].payload["parent"], "explorer.exe")
 
     def test_own_pid_is_ignored(self):
         sensor = ProcessSensor(_cfg())

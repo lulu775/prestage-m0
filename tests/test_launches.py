@@ -169,7 +169,7 @@ class TestLaunches(unittest.TestCase):
             res = launches.evaluate(store)
             self.assertEqual(res.launches, 0)
             json.dumps(res.as_dict(), ensure_ascii=False)
-            self.assertIn("还没有 process_start", launches.format_report(res))
+            self.assertIn("还没有候选启动事件", launches.format_report(res))
 
     def test_report_contains_key_lines(self):
         store = _mk_store(self._scenario())
