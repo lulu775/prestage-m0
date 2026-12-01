@@ -46,7 +46,7 @@ coldstart 已有 14 个窗口；启动预测（`process_start`）刚开始采，
 ## 3. 资产清单
 
 ```
-<项目根>\                  ← git 仓库，工作副本（从 <旧副本> 拷贝）
+<项目根>\                  ← git 仓库，唯一工作副本（旧副本 <旧副本> 已删除）
 ├── HANDOVER.md                 ← 本文件
 ├── README.md                   ← 怎么跑
 ├── analysis-spec.md            ← 分析口径定稿：跑数据前必读
@@ -57,7 +57,8 @@ coldstart 已有 14 个窗口；启动预测（`process_start`）刚开始采，
 ├── tests\                      ← 164 个用例（含 metrics / stability / coldstart / processes / launches）
 ├── tools\                      ← 合成数据、出网冒烟、开机自启启动器/安装脚本
 ├── data\                       ← 运行时库 + 日志（不进 git；数据/日志都在项目内）
-└── .prestage-state\            ← 存储失败标记（不进 git）
+├── .prestage-state\            ← 存储失败标记（不进 git）
+└── backup\                     ← Ollama 启动项 + v0.3.1 历史快照（不进 git）
 ```
 
 **git 历史**（每个提交对应一次实质变更）：
