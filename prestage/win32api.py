@@ -100,6 +100,12 @@ if IS_WINDOWS:  # pragma: no branch
     _user32.GetLastInputInfo.argtypes = [ctypes.POINTER(LASTINPUTINFO)]
     _user32.GetLastInputInfo.restype = wintypes.BOOL
 
+    # 对话框历史里的 PIDL → 路径。shell32 这个调用不是 COM：
+    # 不需要 CoInitialize、没有引用计数、不启动 shell 宿主。
+    _shell32 = ctypes.WinDLL("shell32", use_last_error=True)
+    _shell32.SHGetPathFromIDListW.argtypes = [ctypes.c_void_p, wintypes.LPWSTR]
+    _shell32.SHGetPathFromIDListW.restype = wintypes.BOOL
+
 
 def is_elevated() -> bool:
     """当前进程是否以管理员身份运行。
@@ -361,6 +367,82 @@ def clipboard_kind(timeout_guard=None) -> str | None:
             _user32.CloseClipboard()
     except Exception:
         return None
+
+
+# --------------------------------------------------------------------------
+# 对话框历史（ComDlg32\OpenSavePidlMRU）
+#
+# 用户在"打开 / 保存"对话框里选过的文件，Windows 按扩展名分键存成 PIDL。
+# 它比 Recent 目录覆盖面大：Recent 只记通过 shell 打开的文档，
+# 而 VS Code / Office / 各类编辑器走标准对话框时都会落在这里。
+#
+# 只读 HKCU 下这一个键，不写、不枚举其它键。
+# --------------------------------------------------------------------------
+_COMDLG_ROOT = (
+    r"Software\Microsoft\Windows\CurrentVersion\Explorer\ComDlg32\OpenSavePidlMRU"
+)
+
+
+def comdlg_mru_blobs() -> dict[tuple[str, str], bytes]:
+    """返回 {(扩展名子键, 槽位名): PIDL 原始字节}。
+
+    槽位名是 "0"/"1"/...，MRU 满时最老的槽位会被新条目覆盖——所以判断
+    "有新东西"要看**内容**变了，不是看键名多了没有。
+    """
+    if not IS_WINDOWS:
+        return {}
+    import winreg
+
+    out: dict[tuple[str, str], bytes] = {}
+    try:
+        root = winreg.OpenKey(winreg.HKEY_CURRENT_USER, _COMDLG_ROOT)
+    except OSError:
+        return {}
+    try:
+        i = 0
+        while True:
+            try:
+                sub = winreg.EnumKey(root, i)
+            except OSError:
+                break
+            i += 1
+            if sub == "MRUListEx":
+                continue
+            try:
+                k = winreg.OpenKey(root, sub)
+            except OSError:
+                continue
+            try:
+                j = 0
+                while True:
+                    try:
+                        name, val, _typ = winreg.EnumValue(k, j)
+                    except OSError:
+                        break
+                    j += 1
+                    if name == "MRUListEx" or not isinstance(val, bytes):
+                        continue
+                    if val:
+                        out[(sub, name)] = val
+            finally:
+                k.Close()
+    finally:
+        root.Close()
+    return out
+
+
+def shell_path_from_pidl(blob: bytes) -> str | None:
+    """PIDL → 完整路径。失败返回 None，不猜（网络位置 / 虚拟文件夹会失败）。"""
+    if not IS_WINDOWS or not blob:
+        return None
+    try:
+        buf = ctypes.create_string_buffer(blob, len(blob))
+        out = ctypes.create_unicode_buffer(32768)
+        if _shell32.SHGetPathFromIDListW(ctypes.cast(buf, ctypes.c_void_p), out):
+            return out.value or None
+    except Exception:
+        return None
+    return None
 
 
 # --------------------------------------------------------------------------

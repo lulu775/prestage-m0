@@ -1,5 +1,48 @@
 # 变更记录
 
+## v0.3.9 — 2026-12-02
+
+补第二个 `file_open` 信号源：`ComDlg32\OpenSavePidlMRU`（"打开/保存"对话框历史）。
+起因是 v0.3.8 查出的 `file_recall@10 = 0%`——那个 0 只建立在 Recent 的 88 条记录上，
+其中 62 条连扩展名都没有。要判死这条路，得先把"信号太弱"这个借口堵死。
+测试 171 → 177。
+
+### 新增
+
+- **`ComDlgSensor`**（`prestage/sensors.py`）— 轮询
+  `HKCU\...\ComDlg32\OpenSavePidlMRU` 下的扩展名子键，槽位**内容**变化时发
+  `file_open`，payload 带 `source: "comdlg"`。首次 poll 只建基线；同内容不重复；
+  解析失败 / 排除前缀静默跳过；单轮最多 20 条。
+- **`win32api.comdlg_mru_blobs()` / `win32api.shell_path_from_pidl()`** —
+  PIDL → 完整路径用 `shell32!SHGetPathFromIDListW`，**不引入 COM**：
+  不需要 CoInitialize、没有引用计数、不启动 shell 宿主。
+- **CLI `--enable-comdlg-files`** — 新采集面默认关闭，需显式打开；
+  启动器 `start_prestage.cmd` 已带上这个参数。
+- **测试** — `tests/test_comdlg.py`（6 条）：基线、新槽位、槽位覆盖、轮询间隔、
+  解析失败 / 排除前缀、单轮上限、默认关。171 → 177。
+
+### 实测（本机，2026-12-02）
+
+- `OpenSavePidlMRU` 有 **165 条**记录（41 个扩展名子键），
+  `SHGetPathFromIDListW` **165/165 全部解析成完整路径**——信号源是活的。
+- 去重后 153 条，**重复率 7.3%**；分布在 70 个目录、长尾（top1 目录只出现 9 次）。
+- 含义：补上信号之后文件级召回**大概率还是接近 0**。补它的价值在于把结论
+  从"信号缺失"升级成"行为不重复"——后者才是能判死的证据。
+
+### 口径变更
+
+`analysis-spec.md` 0.3.8 → 0.3.9：新增 §3 偏差 1b（两个 `file_open` 源与各自分辨率）。
+`promises.md` 新增"采集面（读什么）"一节，把 8 个探针的读取边界列全。
+
+### 代价 / 边界
+
+- `comdlg` 没有时间戳，只有"最近用过的顺序"，所以事件时间 = 发现变化的轮询时刻
+  （5s 分辨率，比 `recent_files` 粗 5 倍）。
+- 它**不是**穷尽的文件打开事件：资源管理器双击、终端命令打开、应用内部最近列表
+  都不在里。要全覆盖得上 ETW FileIO，那是 M1 的事。
+- 打开它会让采集面多读一个 HKCU 子键；数据类别与 `recent_files` 相同
+  （用户自己选的本地路径），密文落盘 / 排除前缀 / TTL 三套约束不变。
+
 ## v0.3.8 — 2026-12-02
 
 诊断出两处"实现没有按口径工作"的缺陷：`heartbeat` 让 episode 切分规则从未生效；

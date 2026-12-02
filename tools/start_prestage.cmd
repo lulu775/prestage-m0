@@ -22,8 +22,10 @@ set "TRIES=0"
 :run
 echo [%DATE% %TIME%] start attempt %TRIES% >> "%LOG%"
 rem --recent-files-poll-s 1.0 is required by analysis-spec.md section 3
+rem --enable-comdlg-files adds the ComDlg32 dialog history (new collection surface,
+rem    documented in analysis-spec.md section 3b). Remove it to stop collecting it.
 rem --data-dir keeps the DB/log inside the project folder.
-"%PYTHON_EXE%" -m prestage --data-dir "%DATA%" --recent-files-poll-s 1.0 run >> "%LOG%" 2>&1
+"%PYTHON_EXE%" -m prestage --data-dir "%DATA%" --recent-files-poll-s 1.0 --enable-comdlg-files run >> "%LOG%" 2>&1
 set "RC=%ERRORLEVEL%"
 echo [%DATE% %TIME%] exit %RC% >> "%LOG%"
 

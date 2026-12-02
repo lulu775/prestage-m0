@@ -311,6 +311,63 @@ class RecentFilesSensor(Sensor):
 
 
 # --------------------------------------------------------------------------
+# 5b. 打开/保存对话框历史（ComDlg32）
+# --------------------------------------------------------------------------
+class ComDlgSensor(Sensor):
+    """对话框历史里"用户选过的文件" → `file_open`。
+
+    为什么加它：Recent 目录只覆盖通过 shell 打开的文档，7 天实测 88 条、
+    其中 62 条连扩展名都没有（解析失败回退成文件名）。对话框历史是同一类
+    数据——用户自己选的本地文件路径——但覆盖面大得多：本机 41 个扩展名子键、
+    165 条记录，`SHGetPathFromIDListW` 全部能拿到完整路径。
+
+    ⚠️ 没有时间戳。Windows 只存"最近用过的顺序"，所以事件时间 = 发现变化的
+    轮询时刻（分辨率 = `comdlg_poll_s`）。这条偏差必须写进口径，和
+    `recent_files_poll_s` 一起看。
+
+    首次 poll 只建基线；同一槽位内容不变不重复 emit；解析失败的条目静默跳过。
+    """
+
+    name = "comdlg"
+    MAX_EMIT = 20
+
+    def __init__(self, cfg: Config) -> None:
+        self.cfg = cfg
+        self._last: dict[tuple[str, str], bytes] | None = None
+        self._next_ms = 0
+        self._excludes = cfg.excludes()
+
+    def poll(self, now_ms: int) -> list[RawEvent]:
+        if now_ms < self._next_ms:
+            return []
+        self._next_ms = now_ms + int(self.cfg.comdlg_poll_s * 1000)
+
+        blobs = win32api.comdlg_mru_blobs()
+        if self._last is None:
+            self._last = dict(blobs)
+            return []
+
+        fresh = [(k, v) for k, v in blobs.items() if self._last.get(k) != v]
+        self._last = dict(blobs)
+        if not fresh:
+            return []
+        fresh.sort(key=lambda kv: kv[0])
+        fresh = fresh[-self.MAX_EMIT:]
+
+        events: list[RawEvent] = []
+        for _key, blob in fresh:
+            path = win32api.shell_path_from_pidl(blob)
+            if not path:
+                continue
+            if is_excluded_path(path, self._excludes):
+                continue
+            events.append(
+                RawEvent(now_ms, "file_open", {"name": path, "source": "comdlg"})
+            )
+        return events
+
+
+# --------------------------------------------------------------------------
 # 6. 剪贴板"类型"
 # --------------------------------------------------------------------------
 class ClipboardSensor(Sensor):
@@ -434,6 +491,8 @@ def build_sensors(cfg: Config) -> list[Sensor]:
     ]
     if cfg.enable_recent_files:
         sensors.append(RecentFilesSensor(cfg))
+    if cfg.enable_comdlg_files:
+        sensors.append(ComDlgSensor(cfg))
     if cfg.enable_clipboard:
         sensors.append(ClipboardSensor())
     if cfg.enable_processes:

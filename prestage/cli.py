@@ -58,6 +58,10 @@ def _make_cfg(args) -> Config:
     poll = getattr(args, "recent_files_poll_s", None)
     if poll is not None:
         extra["recent_files_poll_s"] = poll
+    # 新采集面：只有显式打开才采（默认关），免得"随手跑一下"就把
+    # 对话框历史里的文件路径收进来。
+    if getattr(args, "enable_comdlg_files", False):
+        extra["enable_comdlg_files"] = True
     cfg = Config(
         data_dir=Path(args.data_dir).expanduser() if args.data_dir else
         Config().data_dir,
@@ -381,6 +385,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--recent-files-poll-s", type=float, default=None,
         help="最近文件轮询间隔（秒）。实验期建议 1.0；默认 5.0 会抬高主指标约 2.5s",
+    )
+    p.add_argument(
+        "--enable-comdlg-files", action="store_true",
+        help="额外采集'打开/保存'对话框历史（ComDlg32）。默认关；这是一片新采集面",
     )
     p.add_argument("--version", action="version",
                    version=f"prestage {__version__}")

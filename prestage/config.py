@@ -87,6 +87,7 @@ class Config:
     # ---- 采集节奏 ----
     poll_interval_s: float = 1.0
     recent_files_poll_s: float = 5.0
+    comdlg_poll_s: float = 5.0
     clipboard_poll_s: float = 5.0
     max_events_per_day: int = 5_000
 
@@ -95,6 +96,9 @@ class Config:
     harden_acl: bool = True             # 数据目录改成"仅当前用户"
     enable_clipboard: bool = True       # 只记"类型"，永不读内容
     enable_recent_files: bool = True
+    # 对话框历史（ComDlg32\OpenSavePidlMRU）：和 Recent 同类数据（用户自己选的文件
+    # 路径），但覆盖面大得多。作为新采集面默认关闭，需要显式 --enable-comdlg-files。
+    enable_comdlg_files: bool = False
     enable_processes: bool = True       # 只记 exe 名，不读命令行
     excluded_paths: tuple[str, ...] = _DEFAULT_EXCLUDES
 
@@ -112,7 +116,8 @@ class Config:
         # 所有节奏参数都要先过"有限、正数、不低于硬下限"这三关。
         # 只写 `< min` 会漏掉 NaN（比较结果为 False），所以先做类型/有限性检查。
         floor = HARD_CAPS["min_poll_interval_s"]
-        for name in ("poll_interval_s", "recent_files_poll_s", "clipboard_poll_s"):
+        for name in ("poll_interval_s", "recent_files_poll_s", "comdlg_poll_s",
+                     "clipboard_poll_s"):
             value = getattr(self, name)
             if not _is_finite_number(value) or value < floor:
                 raise ConfigError(

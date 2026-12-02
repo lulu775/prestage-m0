@@ -65,6 +65,26 @@
 | REL-10 | BUSY / LOCKED 不计入停机、批次保留补写；READONLY / FULL 首次即停 | `test_busy_is_not_counted_as_failure_and_keeps_batch`、`test_busy_batch_is_written_after_lock_released`、`test_locked_is_treated_like_busy`、`test_readonly_halts_immediately`、`test_disk_full_halts_immediately`、`test_real_sqlite_busy_is_recovered` |
 | REL-11 | 数据提交成功后账本写失败不影响返回值与统计（缺陷 A） | `test_ledger_failure_does_not_fail_committed_write`、`test_throttle_ledger_failure_is_not_a_store_failure` |
 
+## 采集面（读什么，v0.3.9 起）
+
+审计先看这张表：系统能"看见"的东西只有这些。
+
+| 探针 | 读什么 | 不读什么 | 默认 |
+|---|---|---|---|
+| `session` | 桌面状态（是否锁屏） | — | 开 |
+| `foreground` | 前台进程的 exe 路径 | **窗口标题**（`foreground_title_digest` 存在但无人调用） | 开 |
+| `idle` | 最后一次输入距今多少秒 | 输入了什么 | 开 |
+| `network` | 网卡 IPv4 前缀 / 接口索引 | 流量、目标地址、内容 | 开 |
+| `recent_files` | `%APPDATA%\...\Recent\*.lnk` 的目标路径 | 文件内容 | 开 |
+| `comdlg` | `HKCU\...\ComDlg32\OpenSavePidlMRU` 的 PIDL → 路径 | 文件内容；不写注册表 | **关**，需 `--enable-comdlg-files` |
+| `clipboard` | 剪贴板里有哪些格式 | **内容**（从不 `GetClipboardData`） | 开 |
+| `processes` | 进程名 / 父进程名 / 是否有可见窗口 | **命令行参数** | 开 |
+
+`comdlg` 是 v0.3.9 新增的**新采集面**：数据类别与 `recent_files` 相同（用户自己
+选过的本地文件路径），只是覆盖面更大（走标准打开/保存对话框的都会被记下）。
+它受同一套不变量约束：payload 走 DPAPI 密文（INV-01）、排除前缀在产生事件之前
+拦截（INV-09）、TTL 到期物理删除（INV-06）。**默认关闭**，要显式开。
+
 ## 审计备注
 
 - 给审计者：代码 + 本表 + README 的威胁模型，不要给 CHANGELOG。CHANGELOG 是说服材料，不是证据。
