@@ -165,6 +165,112 @@ def decide(
     return Verdict("m1", "中位数 > 30s → 值得进 M1")
 
 
+@dataclass
+class SensitivityRow:
+    gap_min: int
+    episodes: int
+    long_episodes: int
+    measured: int
+    no_file: int
+    short: int
+    median_s: float
+    ci_low_s: float
+    ci_high_s: float
+    verdict: Verdict
+
+    def as_dict(self) -> dict:
+        return {
+            "gap_min": self.gap_min,
+            "episodes": self.episodes,
+            "long_episodes": self.long_episodes,
+            "measured": self.measured,
+            "no_file": self.no_file,
+            "short_lt_30s": self.short,
+            "median_s": round(self.median_s, 2),
+            "ci95_s": [round(self.ci_low_s, 2), round(self.ci_high_s, 2)],
+            "verdict": self.verdict.code,
+        }
+
+
+def sensitivity(
+    events: list,
+    cfg: "Config",
+    gaps: tuple[int, ...] = (2, 5, 10, 15, 30, 60, 120),
+) -> list[SensitivityRow]:
+    """主指标对 `idle_gap_min` 的敏感性。
+
+    只用内存里的原始事件重切 episode，不读也不写库。它回答的是
+    「换一个切分参数，结论会不会翻」——因为 episode 的边界本身是估出来的，
+    主指标的单点值也就跟着估。用法写在 `analysis-spec.md` §1：
+    **方向要稳，单点不许当结论。**
+    """
+    from .episode import segment
+
+    rows: list[SensitivityRow] = []
+    for gap in gaps:
+        drafts = segment(events, cfg.with_overrides(idle_gap_min=gap))
+        vals: list[float] = []
+        short = no_file = long_n = 0
+        for d in drafts:
+            dur_s = (d.ended_at - d.started_at) / 1000.0
+            files = [e.ts for e in d.events if e.kind == "file_open"]
+            if dur_s < MIN_EPISODE_S:
+                short += 1
+                continue
+            long_n += 1
+            if files:
+                vals.append((min(files) - d.started_at) / 1000.0)
+            else:
+                no_file += 1
+        if vals:
+            med = median(vals)
+            lo, hi = bootstrap_median_ci(vals)
+            verdict = decide(med, lo, hi, len(vals))
+        else:
+            med = lo = hi = 0.0
+            verdict = decide(0.0, 0.0, 0.0, 0)
+        rows.append(
+            SensitivityRow(
+                gap_min=gap, episodes=len(drafts), long_episodes=long_n,
+                measured=len(vals), no_file=no_file, short=short,
+                median_s=med, ci_low_s=lo, ci_high_s=hi, verdict=verdict,
+            )
+        )
+    return rows
+
+
+def format_sensitivity(rows: list[SensitivityRow]) -> str:
+    if not rows:
+        return "没有可比的事件。先跑 `run` 和 `analyze`。"
+    lines = [
+        "─ 主指标对 idle_gap_min 的敏感性 ──────────────────────────────",
+        "  gap_min  episode  ≥30s  分母  无file  <30s    中位s        CI95(s)   判定",
+    ]
+    for r in rows:
+        lines.append(
+            f"  {r.gap_min:>7} {r.episodes:>8} {r.long_episodes:>5} {r.measured:>5}"
+            f" {r.no_file:>7} {r.short:>5} {r.median_s:>8.1f}"
+            f" {r.ci_low_s:>7.0f} – {r.ci_high_s:>6.0f}   {r.verdict.code}"
+        )
+    meds = [r.median_s for r in rows if r.measured > 0]
+    codes = {r.verdict.code for r in rows if r.measured > 0}
+    lines.append("")
+    if meds:
+        ratio = max(meds) / min(meds) if min(meds) > 0 else float("inf")
+        lines.append(
+            f"  中位数跨度 {min(meds):.0f}–{max(meds):.0f}s（{ratio:.1f} 倍）；"
+            f"判定集合 = {sorted(codes)}"
+        )
+        if len(codes) == 1:
+            lines.append("  → 判定在所有参数下一致，方向可用；**单点值不可引用，只能引区间**。")
+        else:
+            lines.append("  → 判定随参数变化：只报『数据不足』，不做方向结论。")
+    else:
+        lines.append("  没有任何参数下进入分母：数据不足。")
+    lines.append("──────────────────────────────────────────────────────────────")
+    return "\n".join(lines)
+
+
 def _overlap_ms(a_start: int, a_end: int, b_start: int, b_end: int) -> int:
     return max(0, min(a_end, b_end) - max(a_start, b_start))
 

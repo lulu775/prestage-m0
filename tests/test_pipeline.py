@@ -61,6 +61,23 @@ class TestPipeline(unittest.TestCase):
             b = replay.evaluate(s).as_dict()
             self.assertEqual(a, b)
 
+    def test_replay_splits_hits_by_resource_type(self):
+        """app 命中和 file 命中必须分开报：前者是"用哪个应用"，后者才是"预置文件"。"""
+        with Store(self.cfg, make_vault(True)) as s:
+            self._analyze(s)
+            res = replay.evaluate(s)
+            # 合成数据里的文件是重复出现的，文件级召回必须 > 0
+            self.assertGreater(res.file_episodes, 0)
+            self.assertGreater(res.file_hits, 0)
+            d = res.as_dict()
+            self.assertEqual(d["hits_by_type"]["file"], res.file_hits)
+            self.assertEqual(d["hits_by_type"]["app"], res.app_hits)
+            self.assertIn("file", d["est_saved_by_type_s"])
+            self.assertEqual(
+                d["file_checkpoint_threshold"], replay.CHECKPOINT_FILE_RECALL
+            )
+            self.assertIn("文件级召回", replay.format_report(res))
+
     def test_open_loops_built(self):
         with Store(self.cfg, make_vault(True)) as s:
             self._analyze(s)

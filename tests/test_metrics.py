@@ -237,5 +237,48 @@ class TestCoverage(unittest.TestCase):
             store.close()
 
 
+class TestSensitivity(unittest.TestCase):
+    """主指标的敏感性：episode 边界是估出来的，结论必须看它稳不稳。"""
+
+    def _events(self) -> list[RawEvent]:
+        # 6 段不带锁屏的"坐下来"，每段 35s、间隔 20 分钟
+        t = BASE
+        evs: list[RawEvent] = []
+        for i in range(6):
+            start = t + i * 20 * MIN
+            evs.append(RawEvent(start, "foreground", {"app": "C:/x/a.exe"}))
+            evs.append(RawEvent(start + 35_000, "file_open", {"name": "a.md"}))
+        return evs
+
+    def test_gap_sweep_changes_then_stabilizes(self):
+        cfg = Config(
+            data_dir=Path(tempfile.mkdtemp(prefix="prestage-sens-")),
+            max_events_per_day=20_000,
+        )
+        rows = metrics.sensitivity(self._events(), cfg, (5, 15, 30, 60))
+        self.assertEqual([r.gap_min for r in rows], [5, 15, 30, 60])
+        # 20 分钟的间隔：gap 5/15 切 6 段，gap 30/60 并成 1 段
+        self.assertEqual([r.episodes for r in rows], [6, 6, 1, 1])
+        # 每段 35s，全部进分母；中位数 = 35s（从段首算，不是从 file 时刻算）
+        self.assertEqual([r.measured for r in rows], [6, 6, 1, 1])
+        self.assertAlmostEqual(rows[0].median_s, 35.0)
+        # 6 个样本 < 10：判定只能是数据不足
+        self.assertEqual(rows[0].verdict.code, "insufficient")
+
+        text = metrics.format_sensitivity(rows)
+        self.assertIn("敏感性", text)
+        self.assertIn("单点", text)
+        json.dumps([r.as_dict() for r in rows], ensure_ascii=False)
+
+    def test_empty_events_is_safe(self):
+        cfg = Config(data_dir=Path(tempfile.mkdtemp(prefix="prestage-sens-")))
+        rows = metrics.sensitivity([], cfg, (5, 15))
+        # 每个参数都给一行全零：表格比空列表更能说明"这里真的没有数据"
+        self.assertEqual([r.gap_min for r in rows], [5, 15])
+        self.assertTrue(all(r.episodes == 0 and r.measured == 0 for r in rows))
+        self.assertTrue(all(r.verdict.code == "insufficient" for r in rows))
+        self.assertIn("数据不足", metrics.format_sensitivity(rows))
+
+
 if __name__ == "__main__":
     unittest.main()

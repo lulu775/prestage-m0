@@ -356,6 +356,32 @@ class TestEpisodeEdges(unittest.TestCase):
         self.assertEqual(eps[1]["fingerprint"]["prev_app"], "x.exe")
         self.assertEqual(eps[1]["fingerprint"]["prev_res_type"], "app")
 
+    def test_heartbeat_does_not_hold_episode_open(self):
+        """heartbeat 是存活信号：10 分钟一条，不能把 15 分钟的 gap 堵死。"""
+        base = 1_700_000_000_000
+        evs = [
+            RawEvent(base, "unlock", {}),
+            RawEvent(base + 1_000, "foreground", {"app": "C:/a/x.exe"}),
+        ]
+        # 50 分钟里采集器每 10 分钟报一次"我还在"，但用户没有动作
+        for i in range(1, 6):
+            evs.append(RawEvent(base + i * 600_000, "heartbeat", {}))
+        evs.append(RawEvent(base + 3_000_000, "foreground", {"app": "C:/a/y.exe"}))
+
+        drafts = segment(evs, self.cfg)
+        self.assertEqual(len(drafts), 2)
+        # heartbeat 不进 episode，也不延长它
+        self.assertEqual([e.kind for e in drafts[0].events], ["unlock", "foreground"])
+        self.assertEqual(drafts[0].ended_at, base + 1_000)
+        # 第二段从"用户真的又动了"那一刻起算，而不是从某条心跳起算
+        self.assertEqual(drafts[1].started_at, base + 3_000_000)
+        self.assertEqual(drafts[1].trigger, "idle_gap")
+
+    def test_heartbeat_alone_is_not_an_episode(self):
+        base = 1_700_000_000_000
+        evs = [RawEvent(base + i * 600_000, "heartbeat", {}) for i in range(10)]
+        self.assertEqual(segment(evs, self.cfg), [])
+
     def test_network_context_is_inherited_across_episodes(self):
         base = 1_700_000_000_000
         evs = [

@@ -7,6 +7,9 @@
   a) 解锁
   b) 锁屏
   c) 事件间隔 > idle_gap_min
+
+`heartbeat` 不参与切分（见 LIVENESS_KINDS）：它是采集器的存活信号，
+不是用户活动。让它参与 gap 判断，规则 (c) 就永远不会触发。
 """
 
 from __future__ import annotations
@@ -20,6 +23,13 @@ from .config import Config
 from .store import RawEvent
 
 ResourceResolver = Callable[[str, str], int]
+
+# 只表示"采集器还活着"的事件：既不进 episode，也不刷新 gap。
+# heartbeat 每 10 分钟一条（collector.HEARTBEAT_MS），比 idle_gap_min(15) 还密；
+# 一旦让它参与切分，规则 (c) 永不成立，episode 会退化成"从解锁到锁屏"——
+# 实测最长 12.6 小时，主指标里的"到第一次打开文件的时间"就失去参照点。
+# 存活信号只用于 metrics 的 coverage 观测，那边的口径不受这里影响。
+LIVENESS_KINDS = frozenset({"heartbeat"})
 
 
 @dataclass
@@ -36,6 +46,7 @@ def _basename(p: str) -> str:
 
 def segment(events: list[RawEvent], cfg: Config) -> list[EpisodeDraft]:
     """把事件流切成 episode。输入必须已按 ts 升序。"""
+    events = [ev for ev in events if ev.kind not in LIVENESS_KINDS]
     if not events:
         return []
 

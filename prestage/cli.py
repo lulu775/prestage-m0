@@ -189,6 +189,29 @@ def cmd_metrics(args) -> int:
         store.close()
 
 
+def cmd_sensitivity(args) -> int:
+    cfg, store = _open(args)
+    try:
+        events = list(store.iter_events())
+        if not events:
+            print("库里没有事件。先跑 `run`。")
+            return 1
+        gaps = (
+            tuple(int(g) for g in str(args.gaps).split(",") if g.strip())
+            if args.gaps else (2, 5, 10, 15, 30, 60, 120)
+        )
+        rows = metrics.sensitivity(events, cfg, gaps)
+        if args.json:
+            print(json.dumps(
+                [r.as_dict() for r in rows], ensure_ascii=False, indent=2
+            ))
+        else:
+            print(metrics.format_sensitivity(rows))
+        return 0
+    finally:
+        store.close()
+
+
 def cmd_stability(args) -> int:
     cfg, store = _open(args)
     try:
@@ -383,6 +406,15 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--bootstrap", type=int, default=2_000,
                     help="bootstrap 重采样次数（0 = 关掉，退回点估计）")
     sp.set_defaults(func=cmd_metrics)
+
+    sp = sub.add_parser(
+        "sensitivity",
+        help="主指标对 idle_gap_min 的敏感性（单点值不能引用，只能引区间）",
+    )
+    sp.add_argument("--json", action="store_true")
+    sp.add_argument("--gaps", default=None,
+                    help="逗号分隔的 gap 分钟数，默认 2,5,10,15,30,60,120")
+    sp.set_defaults(func=cmd_sensitivity)
 
     sp = sub.add_parser(
         "stability", help="上下文稳定时间（代理指标，不依赖 file_open）"
