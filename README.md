@@ -1,7 +1,7 @@
 # 预置层 · M0
 
 > 一个只做准备、不做决定、不打扰的系统级中间层。
-> **当前是 M0：只采集、只评估，不做任何准备动作。**（实现版本 v0.3.11）
+> **当前是 M0：只采集、只评估，不做任何准备动作。**（实现版本 v0.3.12）
 
 设计文档：[设计文档-v0.1.md](设计文档-v0.1.md)
 分析口径：[analysis-spec.md](analysis-spec.md)
@@ -105,7 +105,7 @@ powershell -ExecutionPolicy Bypass -File .\tools\install_autostart.ps1 -Remove
 .\run_tests.ps1
 ```
 
-当前 177 个用例全部通过（v0.3.11）。`soak` 只验证链路与资源曲线，不证明预测结论；
+当前 177 个用例全部通过（v0.3.12）。`soak` 只验证链路与资源曲线，不证明预测结论；
 `metrics` / `stability` / `coldstart` 的测试用合成数据，只验证口径，不证明任何现实数字。
 
 ---
