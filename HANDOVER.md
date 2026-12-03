@@ -1,7 +1,10 @@
 # 交接文档
 
+> **2026-12-03 12:55 已停采。** 任务计划 `PreStage M0` 置为 Disabled，采集器进程已结束。
+> 代码、数据（7 天 TTL 会自动清）、文档全部保留；恢复采集看 §4 末尾。**M0 到此收口。**
+>
 > 预置层（Pre-Stage Layer）· M0
-> 版本 0.3.11 ｜ 177 个测试全绿 ｜ 交接日期 2026-12-02
+> 版本 0.3.11 ｜ 177 个测试全绿 ｜ 交接日期 2026-12-03
 
 **如果你只读三份**：这份 → `设计文档-v0.1.md`（为什么做）→ `analysis-spec.md`（数据出来怎么判）。
 安全边界在哪看 `promises.md`。
@@ -160,6 +163,17 @@ Stop-ScheduledTask -TaskName 'PreStage M0'      # 只停当前实例
 
 日志：`<项目根>\data\collector.log`。
 **手动 `run` 前先停任务**，否则会有两个采集器同时写库（BUSY 能兜住，但事件会重复）。
+
+### 恢复采集（2026-12-03 停采后）
+
+任务只是 **Disabled**，配置还在，一条命令就能回来：
+
+```powershell
+Enable-ScheduledTask -TaskName 'PreStage M0'     # 重新启用（下次登录自动跑）
+Start-ScheduledTask  -TaskName 'PreStage M0'     # 或者现在就启一次
+```
+
+要彻底移除：`powershell -ExecutionPolicy Bypass -File .\tools\install_autostart.ps1 -Remove`。
 
 本机另外一件事：**Ollama 的开机自启已关闭**（Startup 里的 `Ollama.lnk` 改名成
 `Ollama.lnk.disabled`，备份在 `<项目根>\backup\ollama-autostart-2026-11-20\Ollama.lnk`）。
